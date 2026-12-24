@@ -1,0 +1,668 @@
+use super::protocol::{
+	DEVICE_ID, DEVICE_NAME, MiniLabEvent, PadBank, ProtocolState, encode_enter_daw_mode, encode_exit_daw_mode, encode_oled, encode_pad_rgb, extract_dominant_rgb, parse_hex_colour,
+	rgb8_to_rgb7,
+};
+use crate::events::inbound;
+use crate::shared::DEVICES;
+
+use std::sync::LazyLock;
+
+use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort};
+use serde::Serialize;
+use tauri::Emitter;
+use tokio::sync::{Mutex, mpsc};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state")]
+pub enum MiniLab3Status {
+	Connected,
+	Disconnected,
+	Busy { reason: String },
+	Paused,
+}
+
+#[derive(Clone, Serialize)]
+pub struct OledUpdateEvent {
+	pub line1: String,
+	pub line2: String,
+	pub progress: Option<u8>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct BankChangedEvent {
+	pub bank: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ProfileSwitchedEvent {
+	pub device: String,
+	pub profile: String,
+}
+
+struct ActiveConnection {
+	out: MidiOutputConnection,
+	_daw_in: MidiInputConnection<()>,
+	_main_in: Option<MidiInputConnection<()>>,
+	daw_out_name: String,
+	daw_in_name: String,
+	event_task: tokio::task::JoinHandle<()>,
+}
+
+struct DriverState {
+	status: MiniLab3Status,
+	paused: bool,
+	conn: Option<ActiveConnection>,
+	bank: PadBank,
+	shift_held: bool,
+	brightness: u8,
+	pad_colors: [(u8, u8, u8); 16],
+	last_oled: (String, String, Option<u8>),
+}
+
+impl Default for DriverState {
+	fn default() -> Self {
+		Self {
+			status: MiniLab3Status::Disconnected,
+			paused: false,
+			conn: None,
+			bank: PadBank::A,
+			shift_held: false,
+			brightness: 100,
+			pad_colors: [(0, 0, 0); 16],
+			last_oled: ("MiniDeck".to_owned(), "Default".to_owned(), None),
+		}
+	}
+}
+
+static STATE: LazyLock<Mutex<DriverState>> = LazyLock::new(|| Mutex::new(DriverState::default()));
+
+fn emit_event<T: Serialize + Clone>(event: &str, payload: T) {
+	if let Some(app) = crate::APP_HANDLE.get() {
+		let _ = app.emit(event, payload);
+	}
+}
+
+fn set_status(state: &mut DriverState, next: MiniLab3Status) {
+	if state.status != next {
+		state.status = next.clone();
+		emit_event("minilab3_status", next);
+	}
+}
+
+fn is_daw_out_name(name: &str) -> bool {
+	let lower = name.to_lowercase();
+	lower.contains("minilab3") && (lower.contains("midiout2") || lower.contains("daw"))
+}
+
+fn is_daw_in_name(name: &str) -> bool {
+	let lower = name.to_lowercase();
+	lower.contains("minilab3") && (lower.contains("midiin2") || lower.contains("daw"))
+}
+
+fn is_main_in_name(name: &str) -> bool {
+	let lower = name.to_lowercase();
+	lower.contains("minilab3")
+		&& !lower.contains("midiin2")
+		&& !lower.contains("midiin3")
+		&& !lower.contains("midiin4")
+		&& !lower.contains("daw")
+		&& !lower.contains("din")
+		&& !lower.contains("alv")
+}
+
+fn find_daw_out_port(midi_out: &MidiOutput) -> Option<(MidiOutputPort, String)> {
+	midi_out.ports().into_iter().find_map(|port| {
+		let name = midi_out.port_name(&port).ok()?;
+		is_daw_out_name(&name).then_some((port, name))
+	})
+}
+
+fn find_daw_in_port(midi_in: &MidiInput) -> Option<(MidiInputPort, String)> {
+	midi_in.ports().into_iter().find_map(|port| {
+		let name = midi_in.port_name(&port).ok()?;
+		is_daw_in_name(&name).then_some((port, name))
+	})
+}
+
+fn find_main_in_port(midi_in: &MidiInput) -> Option<(MidiInputPort, String)> {
+	midi_in.ports().into_iter().find_map(|port| {
+		let name = midi_in.port_name(&port).ok()?;
+		is_main_in_name(&name).then_some((port, name))
+	})
+}
+
+fn send_pad_led_raw(out: &mut MidiOutputConnection, bank: PadBank, pad_idx: u8, rgb8: (u8, u8, u8), brightness: u8) -> bool {
+	let (r, g, b) = rgb8_to_rgb7(rgb8.0, rgb8.1, rgb8.2, brightness);
+	if let Some(msg) = encode_pad_rgb(bank, pad_idx, r, g, b) {
+		out.send(&msg).is_ok()
+	} else {
+		true
+	}
+}
+
+fn sync_active_bank_leds(state: &mut DriverState) -> bool {
+	let bank = state.bank;
+	let offset = bank.offset() as usize;
+	let brightness = state.brightness;
+	let colors = state.pad_colors;
+	let Some(conn) = state.conn.as_mut() else {
+		return false;
+	};
+	for i in 0..8u8 {
+		if !send_pad_led_raw(&mut conn.out, bank, i, colors[offset + i as usize], brightness) {
+			return false;
+		}
+	}
+	true
+}
+
+fn sync_shift_encoder_leds(state: &mut DriverState, bound: [bool; 8]) {
+	let bank = state.bank;
+	let brightness = state.brightness;
+	let Some(conn) = state.conn.as_mut() else {
+		return;
+	};
+	for (i, &is_bound) in bound.iter().enumerate() {
+		let rgb = if is_bound { (0, 200, 255) } else { (24, 24, 24) };
+		let _ = send_pad_led_raw(&mut conn.out, bank, i as u8, rgb, brightness);
+	}
+}
+
+fn clear_hardware_leds(out: &mut MidiOutputConnection) {
+	for bank in [PadBank::A, PadBank::B] {
+		for i in 0..8u8 {
+			if let Some(msg) = encode_pad_rgb(bank, i, 0, 0, 0) {
+				let _ = out.send(&msg);
+			}
+		}
+	}
+}
+
+fn teardown_connection(conn: ActiveConnection, send_exit: bool) {
+	let mut out = conn.out;
+	conn.event_task.abort();
+	if send_exit {
+		clear_hardware_leds(&mut out);
+		let _ = out.send(&encode_exit_daw_mode());
+	}
+	drop(out);
+	drop(conn._daw_in);
+	drop(conn._main_in);
+}
+
+fn send_oled_internal(state: &mut DriverState, line1: String, line2: String, progress: Option<u8>, persistent: bool) -> bool {
+	state.last_oled = (line1.clone(), line2.clone(), progress);
+	emit_event(
+		"minilab3_oled_update",
+		OledUpdateEvent {
+			line1: line1.clone(),
+			line2: line2.clone(),
+			progress,
+		},
+	);
+	let Some(conn) = state.conn.as_mut() else {
+		return false;
+	};
+	conn.out.send(&encode_oled(&line1, &line2, progress, persistent)).is_ok()
+}
+
+/// Update the MiniLab 3 OLED screen and emit `"minilab3_oled_update"`.
+pub async fn update_oled(line1: impl Into<String>, line2: impl Into<String>, progress: Option<u8>, persistent: bool) {
+	let mut state = STATE.lock().await;
+	send_oled_internal(&mut state, line1.into(), line2.into(), progress, persistent);
+}
+
+/// Hook for fader changes (0..4, value 0..=127). PR 2 wires WASAPI/takeover here.
+pub async fn on_fader_change(_device_id: &str, fader_idx: u8, value: u8) {
+	let pct = ((value as u32 * 100) / 127) as u8;
+	update_oled(format!("Fader {}", fader_idx + 1), format!("{pct}%"), Some(value), false).await;
+}
+
+/// Hook for 25 mini-key presses/releases (0..25). PR 2 wires global/override bindings here.
+pub async fn on_piano_key(_device_id: &str, key_idx: u8, pressed: bool) {
+	log::debug!("MiniLab 3 piano key {key_idx} {}", if pressed { "down" } else { "up" });
+}
+
+async fn get_bound_encoders() -> [bool; 8] {
+	let mut bound = [false; 8];
+	let locks = crate::store::profiles::acquire_locks().await;
+	let Some(device) = DEVICES.get(DEVICE_ID) else {
+		return bound;
+	};
+	let selected = match crate::store::profiles::DEVICE_STORES.write().await.get_selected_profile(DEVICE_ID) {
+		Ok(p) => p,
+		Err(_) => return bound,
+	};
+	if let Ok(store) = locks.profile_stores.get_profile_store(&device, &selected) {
+		for (i, slot) in store.value.sliders.iter().take(8).enumerate() {
+			bound[i] = slot.is_some();
+		}
+	}
+	bound
+}
+
+async fn switch_minilab3_profile(profile_id: &str) {
+	if let Err(error) = crate::events::frontend::profiles::set_selected_profile(DEVICE_ID.to_owned(), profile_id.to_owned()).await {
+		log::warn!("MiniLab 3 failed to switch profile to {profile_id}: {error}");
+		return;
+	}
+
+	let event = ProfileSwitchedEvent {
+		device: DEVICE_ID.to_owned(),
+		profile: profile_id.to_owned(),
+	};
+	emit_event("switch_profile", event.clone());
+	emit_event("minilab3_profile_switched", event);
+	update_oled("Profile", profile_id, None, true).await;
+}
+
+async fn cycle_profile(ticks: i16) {
+	let Ok(mut profiles) = crate::store::profiles::get_device_profiles(DEVICE_ID) else {
+		return;
+	};
+	if profiles.is_empty() {
+		return;
+	}
+	profiles.sort();
+	let current = crate::store::profiles::DEVICE_STORES
+		.write()
+		.await
+		.get_selected_profile(DEVICE_ID)
+		.unwrap_or_else(|_| profiles[0].clone());
+	let idx = profiles.iter().position(|p| p == &current).unwrap_or(0);
+	let next_idx = if ticks > 0 {
+		(idx + 1) % profiles.len()
+	} else {
+		(idx + profiles.len() - 1) % profiles.len()
+	};
+	let next_profile = profiles[next_idx].clone();
+	if next_profile != current {
+		switch_minilab3_profile(&next_profile).await;
+	} else {
+		update_oled("Profile", &current, None, true).await;
+	}
+}
+
+async fn handle_midi_event(event: MiniLabEvent) {
+	let press = |position| inbound::PayloadEvent {
+		payload: inbound::devices::PressPayload {
+			device: DEVICE_ID.to_owned(),
+			position,
+		},
+	};
+	let ticks_event = |position, ticks| inbound::PayloadEvent {
+		payload: inbound::devices::TicksPayload {
+			device: DEVICE_ID.to_owned(),
+			position,
+			ticks,
+		},
+	};
+
+	match event {
+		MiniLabEvent::Pad { position, pressed } => {
+			let res = if pressed {
+				inbound::devices::key_down(press(position)).await
+			} else {
+				inbound::devices::key_up(press(position)).await
+			};
+			if let Err(error) = res {
+				log::warn!("MiniLab 3 pad event error: {error}");
+			}
+		}
+		MiniLabEvent::EncoderRotate { index, ticks } => {
+			if let Err(error) = inbound::devices::encoder_change(ticks_event(index, ticks)).await {
+				log::warn!("MiniLab 3 encoder rotate error: {error}");
+			}
+		}
+		MiniLabEvent::EncoderPress { index, pressed } => {
+			let res = if pressed {
+				inbound::devices::encoder_down(press(index)).await
+			} else {
+				inbound::devices::encoder_up(press(index)).await
+			};
+			if let Err(error) = res {
+				log::warn!("MiniLab 3 encoder press error: {error}");
+			}
+		}
+		MiniLabEvent::Fader { index, value } => {
+			on_fader_change(DEVICE_ID, index, value).await;
+		}
+		MiniLabEvent::PianoKey { key, pressed } => {
+			on_piano_key(DEVICE_ID, key, pressed).await;
+		}
+		MiniLabEvent::Shift { held } => {
+			if held {
+				let bound = get_bound_encoders().await;
+				let mut state = STATE.lock().await;
+				state.shift_held = true;
+				sync_shift_encoder_leds(&mut state, bound);
+			} else {
+				let mut state = STATE.lock().await;
+				state.shift_held = false;
+				let _ = sync_active_bank_leds(&mut state);
+			}
+		}
+		MiniLabEvent::BankChanged { bank } => {
+			let mut state = STATE.lock().await;
+			if state.bank != bank {
+				state.bank = bank;
+				emit_event("minilab3_bank_changed", BankChangedEvent { bank: bank.as_str().to_owned() });
+				if !state.shift_held {
+					let _ = sync_active_bank_leds(&mut state);
+				}
+			}
+		}
+		MiniLabEvent::MainEncoderRotate { ticks } => {
+			cycle_profile(ticks).await;
+		}
+		MiniLabEvent::MainEncoderClick { pressed } => {
+			if !pressed {
+				return;
+			}
+			let next_bank = {
+				let mut state = STATE.lock().await;
+				state.bank = state.bank.toggle();
+				let bank = state.bank;
+				emit_event("minilab3_bank_changed", BankChangedEvent { bank: bank.as_str().to_owned() });
+				if !state.shift_held {
+					let _ = sync_active_bank_leds(&mut state);
+				}
+				bank
+			};
+			let current = crate::store::profiles::DEVICE_STORES
+				.write()
+				.await
+				.get_selected_profile(DEVICE_ID)
+				.unwrap_or_else(|_| "Default".to_owned());
+			update_oled(current, format!("Bank {}", next_bank.as_str()), None, true).await;
+		}
+	}
+}
+
+fn open_connections() -> Result<ActiveConnection, MiniLab3Status> {
+	let midi_out = MidiOutput::new("minideck-ml3-out").map_err(|e| MiniLab3Status::Busy { reason: e.to_string() })?;
+	let (daw_out_port, daw_out_name) = find_daw_out_port(&midi_out).ok_or(MiniLab3Status::Disconnected)?;
+
+	let mut daw_midi_in = MidiInput::new("minideck-ml3-daw-in").map_err(|e| MiniLab3Status::Busy { reason: e.to_string() })?;
+	daw_midi_in.ignore(Ignore::None);
+	let (daw_in_port, daw_in_name) = find_daw_in_port(&daw_midi_in).ok_or(MiniLab3Status::Disconnected)?;
+
+	let mut out = midi_out.connect(&daw_out_port, "minideck-daw-out").map_err(|e| MiniLab3Status::Busy {
+		reason: format!("Failed to open {daw_out_name}: {e}"),
+	})?;
+
+	let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+	let tx_daw = tx.clone();
+	let daw_in = daw_midi_in
+		.connect(
+			&daw_in_port,
+			"minideck-daw-in",
+			move |_ts, msg, _| {
+				let _ = tx_daw.send(msg.to_vec());
+			},
+			(),
+		)
+		.map_err(|e| MiniLab3Status::Busy {
+			reason: format!("Failed to open {daw_in_name}: {e}"),
+		})?;
+
+	// Main port carries the 25 mini-keys; non-fatal if another app holds only the main port.
+	let main_in = MidiInput::new("minideck-ml3-main-in").ok().and_then(|mut mi| {
+		mi.ignore(Ignore::None);
+		let (port, name) = find_main_in_port(&mi)?;
+		let tx_main = tx.clone();
+		match mi.connect(
+			&port,
+			"minideck-main-in",
+			move |_ts, msg, _| {
+				let _ = tx_main.send(msg.to_vec());
+			},
+			(),
+		) {
+			Ok(conn) => Some(conn),
+			Err(error) => {
+				log::warn!("MiniLab 3 main MIDI port {name} unavailable: {error}");
+				None
+			}
+		}
+	});
+
+	if let Err(error) = out.send(&encode_enter_daw_mode()) {
+		return Err(MiniLab3Status::Busy {
+			reason: format!("Failed to send DAW handshake: {error}"),
+		});
+	}
+
+	let event_task = tokio::spawn(async move {
+		let mut protocol = ProtocolState::new();
+		while let Some(raw) = rx.recv().await {
+			for ev in protocol.decode_message(&raw) {
+				handle_midi_event(ev).await;
+			}
+		}
+	});
+
+	Ok(ActiveConnection {
+		out,
+		_daw_in: daw_in,
+		_main_in: main_in,
+		daw_out_name,
+		daw_in_name,
+		event_task,
+	})
+}
+
+fn ports_present(daw_out_name: &str, daw_in_name: &str) -> bool {
+	let out_ok = MidiOutput::new("minideck-ml3-probe-out")
+		.ok()
+		.is_some_and(|m| m.ports().iter().any(|p| m.port_name(p).ok().as_deref() == Some(daw_out_name)));
+	let in_ok = MidiInput::new("minideck-ml3-probe-in")
+		.ok()
+		.is_some_and(|m| m.ports().iter().any(|p| m.port_name(p).ok().as_deref() == Some(daw_in_name)));
+	out_ok && in_ok
+}
+
+/// Poll for MiniLab 3 hot-plug connect / disconnect. Called periodically from background loop.
+pub async fn poll_device() {
+	let action = {
+		let mut state = STATE.lock().await;
+		if state.paused {
+			return;
+		}
+		if let Some(conn) = state.conn.as_ref() {
+			if ports_present(&conn.daw_out_name, &conn.daw_in_name) {
+				return;
+			}
+			let old = state.conn.take().unwrap();
+			teardown_connection(old, false);
+			set_status(&mut state, MiniLab3Status::Disconnected);
+			Some(false)
+		} else {
+			match open_connections() {
+				Ok(conn) => {
+					state.conn = Some(conn);
+					state.shift_held = false;
+					set_status(&mut state, MiniLab3Status::Connected);
+					let _ = sync_active_bank_leds(&mut state);
+					let (l1, l2, prog) = state.last_oled.clone();
+					let _ = send_oled_internal(&mut state, l1, l2, prog, true);
+					Some(true)
+				}
+				Err(status) => {
+					set_status(&mut state, status);
+					None
+				}
+			}
+		}
+	};
+
+	match action {
+		Some(true) => {
+			log::info!("Connected to {DEVICE_NAME}");
+			if !DEVICES.contains_key(DEVICE_ID) {
+				let res = inbound::devices::register_device(
+					"",
+					inbound::PayloadEvent {
+						payload: crate::shared::DeviceInfo {
+							id: DEVICE_ID.to_owned(),
+							plugin: String::new(),
+							name: DEVICE_NAME.to_owned(),
+							rows: 2,
+							columns: 8,
+							encoders: 8,
+							touchpoints: 0,
+							infobars: 0,
+							faders: 4,
+							piano_keys: 25,
+							r#type: 7,
+						},
+					},
+				)
+				.await;
+				if let Err(error) = res {
+					log::error!("Failed to register MiniLab 3: {error}");
+				}
+			}
+			let active_profile = crate::store::profiles::DEVICE_STORES
+				.write()
+				.await
+				.get_selected_profile(DEVICE_ID)
+				.unwrap_or_else(|_| "Default".to_owned());
+			update_oled("MiniDeck", active_profile, None, true).await;
+		}
+		Some(false) => {
+			log::info!("Disconnected from {DEVICE_NAME}");
+			let _ = inbound::devices::deregister_device(
+				"",
+				inbound::PayloadEvent {
+					payload: DEVICE_ID.to_owned(),
+				},
+			)
+			.await;
+		}
+		None => {}
+	}
+}
+
+pub async fn get_status() -> MiniLab3Status {
+	STATE.lock().await.status.clone()
+}
+
+pub async fn is_paused() -> bool {
+	STATE.lock().await.paused
+}
+
+/// Pause or resume MIDI ownership so a DAW can open the MiniLab 3 ports cleanly.
+pub async fn set_paused(paused: bool) -> MiniLab3Status {
+	if paused {
+		let mut state = STATE.lock().await;
+		state.paused = true;
+		if let Some(conn) = state.conn.take() {
+			teardown_connection(conn, true);
+		}
+		set_status(&mut state, MiniLab3Status::Paused);
+		return state.status.clone();
+	}
+
+	{
+		let mut state = STATE.lock().await;
+		state.paused = false;
+		if state.status == MiniLab3Status::Paused {
+			set_status(&mut state, MiniLab3Status::Disconnected);
+		}
+	}
+	poll_device().await;
+	get_status().await
+}
+
+/// Re-enter DAW mode and restore RGB LEDs + OLED after Windows sleep/wake.
+pub async fn resync_after_wake() {
+	let needs_reconnect = {
+		let mut state = STATE.lock().await;
+		if state.paused {
+			return;
+		}
+		if let Some(conn) = state.conn.as_mut() {
+			let ok = conn.out.send(&encode_enter_daw_mode()).is_ok();
+			if ok {
+				let _ = sync_active_bank_leds(&mut state);
+				let (l1, l2, prog) = state.last_oled.clone();
+				let _ = send_oled_internal(&mut state, l1, l2, prog, true);
+				false
+			} else {
+				let old = state.conn.take().unwrap();
+				teardown_connection(old, false);
+				set_status(&mut state, MiniLab3Status::Disconnected);
+				true
+			}
+		} else {
+			true
+		}
+	};
+
+	if needs_reconnect {
+		poll_device().await;
+	}
+}
+
+async fn resolve_led_override(context: &crate::shared::Context) -> Option<(u8, u8, u8)> {
+	let locks = crate::store::profiles::acquire_locks().await;
+	let slot = crate::store::profiles::get_slot(context, &locks).await.ok()?;
+	let instance = slot.as_ref()?;
+	let state = instance.states.get(instance.current_state as usize)?;
+	let hex = state.led_colour.as_deref()?;
+	parse_hex_colour(hex)
+}
+
+pub async fn update_image(context: &crate::shared::Context, image: Option<&str>) -> Result<(), anyhow::Error> {
+	if context.controller != "Keypad" || context.position >= 16 {
+		return Ok(());
+	}
+
+	let rgb = if let Some(override_rgb) = resolve_led_override(context).await {
+		override_rgb
+	} else if let Some(uri) = image {
+		extract_dominant_rgb(uri).unwrap_or((0, 0, 0))
+	} else {
+		(0, 0, 0)
+	};
+
+	let mut state = STATE.lock().await;
+	state.pad_colors[context.position as usize] = rgb;
+	let bank = state.bank;
+	let offset = bank.offset();
+	let brightness = state.brightness;
+	if !state.shift_held && context.position >= offset && context.position < offset + 8 {
+		if let Some(conn) = state.conn.as_mut() {
+			let _ = send_pad_led_raw(&mut conn.out, bank, context.position - offset, rgb, brightness);
+		}
+	}
+	Ok(())
+}
+
+pub async fn clear_screen(_device: &str) -> Result<(), anyhow::Error> {
+	let mut state = STATE.lock().await;
+	state.pad_colors = [(0, 0, 0); 16];
+	if let Some(conn) = state.conn.as_mut() {
+		clear_hardware_leds(&mut conn.out);
+	}
+	Ok(())
+}
+
+pub async fn set_brightness(_device: &str, brightness: u8) {
+	let mut state = STATE.lock().await;
+	state.brightness = brightness.min(100);
+	if !state.shift_held {
+		let _ = sync_active_bank_leds(&mut state);
+	}
+}
+
+/// Clean DAW-mode exit and LED clear on app exit.
+pub async fn shutdown() {
+	let mut state = STATE.lock().await;
+	state.paused = true;
+	if let Some(conn) = state.conn.take() {
+		teardown_connection(conn, true);
+	}
+	state.status = MiniLab3Status::Disconnected;
+}

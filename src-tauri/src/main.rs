@@ -6,6 +6,7 @@ mod device_sleep;
 mod elgato;
 mod encoder_layouts;
 mod events;
+mod minilab3;
 mod plugins;
 mod power_events;
 mod shared;
@@ -83,6 +84,8 @@ async fn main() {
 			frontend::get_application_profiles,
 			frontend::set_application_profiles,
 			frontend::get_fonts,
+			frontend::get_minilab3_status,
+			frontend::set_minilab3_paused,
 			frontend::instances::create_instance,
 			frontend::instances::move_instance,
 			frontend::instances::remove_instance,
@@ -212,6 +215,13 @@ If you have already donated, thank you so much for your support!"#,
 
 			tokio::spawn(async {
 				loop {
+					minilab3::poll_device().await;
+					tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+				}
+			});
+
+			tokio::spawn(async {
+				loop {
 					tokio::time::sleep(SAVE_PROBE).await;
 					if let Err(error) = store::profiles::flush_stale_profiles().await {
 						log::error!("Failed to flush stale profiles: {error}");
@@ -230,10 +240,14 @@ If you have already donated, thank you so much for your support!"#,
 				.build(app)?;
 			let show = MenuItemBuilder::with_id("show", "Show").build(app)?;
 			let hide = MenuItemBuilder::with_id("hide", "Hide").build(app)?;
+			let pause_ml3 = MenuItemBuilder::with_id("pause_minilab3", "Pause / Release MiniLab 3 MIDI").build(app)?;
+			let pause_ml3_item = pause_ml3.clone();
 			let restart = MenuItemBuilder::with_id("restart", "Restart").build(app)?;
 			let quit = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
 			let separator = PredefinedMenuItem::separator(app)?;
-			let menu = MenuBuilder::new(app).items(&[&label, &separator, &show, &hide, &separator, &restart, &quit]).build()?;
+			let menu = MenuBuilder::new(app)
+				.items(&[&label, &separator, &show, &hide, &separator, &pause_ml3, &separator, &restart, &quit])
+				.build()?;
 			let _tray = TrayIconBuilder::with_id("opendeck")
 				.menu(&menu)
 				.icon(app.default_window_icon().unwrap().clone())
@@ -253,6 +267,15 @@ If you have already donated, thank you so much for your support!"#,
 					let _ = match event.id().as_ref() {
 						"show" => show_window(app),
 						"hide" => hide_window(app),
+						"pause_minilab3" => {
+							let item = pause_ml3_item.clone();
+							tauri::async_runtime::spawn(async move {
+								let next_paused = !minilab3::is_paused().await;
+								let _ = minilab3::set_paused(next_paused).await;
+								let _ = item.set_text(if next_paused { "Resume MiniLab 3 MIDI" } else { "Pause / Release MiniLab 3 MIDI" });
+							});
+							Ok(())
+						}
 						"restart" => shared::restart(app),
 						"quit" => {
 							app.exit(0);
@@ -404,10 +427,15 @@ If you have already donated, thank you so much for your support!"#,
 	app.run(|app, event| {
 		if let tauri::RunEvent::Exit = event {
 			futures::executor::block_on(tokio::task::unconstrained(async {
-				let device_ids = shared::DEVICES.iter().filter(|entry| !entry.id.starts_with("sd-")).map(|entry| entry.id.clone()).collect::<Vec<_>>();
+				let device_ids = shared::DEVICES
+					.iter()
+					.filter(|entry| !entry.id.starts_with("sd-") && !entry.id.starts_with("ml3-"))
+					.map(|entry| entry.id.clone())
+					.collect::<Vec<_>>();
 				for id in device_ids {
 					let _ = events::outbound::devices::clear_screen(id).await;
 				}
+				minilab3::shutdown().await;
 			}));
 
 			#[cfg(windows)]

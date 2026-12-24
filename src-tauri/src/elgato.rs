@@ -178,6 +178,8 @@ async fn init(device: AsyncStreamDeck, device_id: String) {
 				encoders: kind.encoder_count(),
 				touchpoints: kind.touchpoint_count(),
 				infobars: if kind == Kind::Neo { 1 } else { 0 },
+				faders: 0,
+				piano_keys: 0,
 				r#type: device_type,
 			},
 		},

@@ -1,6 +1,6 @@
 //! Duplicates of many structs to facilitate saving profiles to disk in a format that can be transferred between devices or systems.
 
-use crate::shared::{Action, ActionContext, ActionInstance, ActionState, Profile};
+use crate::shared::{Action, ActionContext, ActionInstance, ActionState, FaderBinding, Profile};
 
 use std::{
 	fs,
@@ -208,6 +208,10 @@ pub struct DiskProfile {
 	pub sliders: Vec<Option<DiskActionInstance>>,
 	#[serde(default)]
 	pub infobars: Vec<Option<DiskActionInstance>>,
+	#[serde(default)]
+	pub faders: Vec<Option<FaderBinding>>,
+	#[serde(default)]
+	pub piano_keys: Vec<Option<DiskActionInstance>>,
 }
 
 impl From<&Profile> for DiskProfile {
@@ -216,6 +220,8 @@ impl From<&Profile> for DiskProfile {
 			keys: value.keys.clone().into_iter().map(|x| x.map(|v| v.into())).collect(),
 			sliders: value.sliders.clone().into_iter().map(|x| x.map(|v| v.into())).collect(),
 			infobars: value.infobars.clone().into_iter().map(|x| x.map(|v| v.into())).collect(),
+			faders: value.faders.clone(),
+			piano_keys: value.piano_keys.clone().into_iter().map(|x| x.map(|v| v.into())).collect(),
 		}
 	}
 }
@@ -232,6 +238,8 @@ impl DiskProfile {
 			keys: self.keys.into_iter().map(|x| x.map(|v| v.into_action_instance(path))).collect(),
 			sliders: self.sliders.into_iter().map(|x| x.map(|v| v.into_action_instance(path))).collect(),
 			infobars: self.infobars.into_iter().map(|x| x.map(|v| v.into_action_instance(path))).collect(),
+			faders: self.faders,
+			piano_keys: self.piano_keys.into_iter().map(|x| x.map(|v| v.into_action_instance(path))).collect(),
 
 			stale: false,
 		}

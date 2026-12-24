@@ -42,6 +42,10 @@ pub struct DeviceInfo {
 	pub touchpoints: u8,
 	#[serde_inline_default(0)]
 	pub infobars: u8,
+	#[serde_inline_default(0)]
+	pub faders: u8,
+	#[serde_inline_default(0)]
+	pub piano_keys: u8,
 	pub r#type: u8,
 }
 
@@ -165,6 +169,8 @@ pub struct ActionState {
 	pub stroke_size: FontSize,
 	#[serde(alias = "FontUnderline")]
 	pub underline: bool,
+	#[serde(default, alias = "LedColour")]
+	pub led_colour: Option<String>,
 }
 
 impl Default for ActionState {
@@ -186,6 +192,7 @@ impl Default for ActionState {
 			size: FontSize(16),
 			stroke_size: FontSize(3),
 			underline: false,
+			led_colour: None,
 		}
 	}
 }
@@ -450,6 +457,25 @@ pub struct ActionInstance {
 	pub children: Option<Vec<ActionInstance>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum FaderMode {
+	MasterVolume,
+	AppVolume { process_name: String },
+	MicVolume,
+	DialAdapter { encoder_position: u8, sensitivity: u8 },
+}
+
+#[serde_inline_default]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaderBinding {
+	pub mode: FaderMode,
+	#[serde_inline_default(true)]
+	pub soft_takeover: bool,
+	#[serde_inline_default(String::new())]
+	pub label: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
 	pub id: String,
@@ -457,6 +483,10 @@ pub struct Profile {
 	pub sliders: Vec<Option<ActionInstance>>,
 	#[serde(default)]
 	pub infobars: Vec<Option<ActionInstance>>,
+	#[serde(default)]
+	pub faders: Vec<Option<FaderBinding>>,
+	#[serde(default)]
+	pub piano_keys: Vec<Option<ActionInstance>>,
 
 	#[serde(skip)]
 	pub stale: bool,
