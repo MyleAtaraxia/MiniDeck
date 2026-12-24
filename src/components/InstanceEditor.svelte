@@ -72,7 +72,7 @@
 				controller: contextParts[2],
 				position: parseInt(contextParts[3], 10),
 			};
-			await invoke("update_image", { context, image: canvas ? canvas.toDataURL("image/png") : null });
+			await invoke("update_image", { context, image: canvas ? canvas.toDataURL("image/jpeg") : null });
 		}
 	}
 </script>

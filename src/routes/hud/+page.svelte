@@ -19,6 +19,7 @@
 	let visible = false;
 
 	let hideTimer: ReturnType<typeof setTimeout> | null = null;
+	let fadeTimer: ReturnType<typeof setTimeout> | null = null;
 	let seq = 0;
 	const unlisteners: UnlistenFn[] = [];
 
@@ -59,11 +60,16 @@
 		} catch {}
 
 		if (hideTimer) clearTimeout(hideTimer);
-		hideTimer = setTimeout(async () => {
+		if (fadeTimer) clearTimeout(fadeTimer);
+		hideTimer = setTimeout(() => {
+			if (currentSeq !== seq) return;
 			visible = false;
-			try {
-				await invoke("hide_hud");
-			} catch {}
+			fadeTimer = setTimeout(async () => {
+				if (currentSeq !== seq) return;
+				try {
+					await invoke("hide_hud");
+				} catch {}
+			}, 160);
 		}, HUD_TIMEOUT_MS);
 	}
 
@@ -92,6 +98,7 @@
 
 	onDestroy(() => {
 		if (hideTimer) clearTimeout(hideTimer);
+		if (fadeTimer) clearTimeout(fadeTimer);
 		for (const unlisten of unlisteners) unlisten();
 	});
 </script>

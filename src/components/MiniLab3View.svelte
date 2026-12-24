@@ -284,7 +284,7 @@
 			mode = {
 				type: "DialAdapter",
 				encoder_position: Math.max(0, Math.min(7, Number(faderEncoderPosition) || 0)),
-				sensitivity: Math.max(0.1, Number(faderSensitivity) || 1),
+				sensitivity: Math.max(1, Math.min(255, Math.round(Number(faderSensitivity) || 1))),
 			};
 		} else if (faderModeType === "MicVolume") {
 			mode = { type: "MicVolume" };
@@ -687,9 +687,9 @@
 							<span>Sensitivity</span>
 							<input
 								type="number"
-								min="0.1"
-								max="10"
-								step="0.1"
+								min="1"
+								max="255"
+								step="1"
 								bind:value={faderSensitivity}
 								class="px-2 py-1.5 bg-neutral-700 border border-neutral-600 rounded-lg text-neutral-200"
 							/>
