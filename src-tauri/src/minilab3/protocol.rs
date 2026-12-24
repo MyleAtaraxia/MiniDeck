@@ -76,6 +76,8 @@ pub struct ProtocolState {
 	/// Per-pad velocity threshold overrides (0 = use global `pad_velocity_threshold`, 1..=127 = override).
 	pub pad_velocity_overrides: [u8; 16],
 	active_pads: [bool; 16],
+	held_pads: [bool; 16],
+	last_held_pad: Option<(u8, u8)>,
 	active_shift_encoders: [bool; 8],
 	last_encoder_values: [Option<u8>; 8],
 }
@@ -88,9 +90,23 @@ impl Default for ProtocolState {
 			pad_velocity_threshold: 1,
 			pad_velocity_overrides: [0; 16],
 			active_pads: [false; 16],
+			held_pads: [false; 16],
+			last_held_pad: None,
 			active_shift_encoders: [false; 8],
 			last_encoder_values: [None; 8],
 		}
+	}
+}
+
+fn pad_note_info(note: u8) -> Option<(PadBank, u8, u8)> {
+	if (PAD_BANK_A_NOTE_START..PAD_BANK_A_NOTE_START + 8).contains(&note) {
+		let pad_idx = note - PAD_BANK_A_NOTE_START;
+		Some((PadBank::A, pad_idx, pad_idx))
+	} else if (PAD_BANK_B_NOTE_START..PAD_BANK_B_NOTE_START + 8).contains(&note) {
+		let pad_idx = note - PAD_BANK_B_NOTE_START;
+		Some((PadBank::B, pad_idx, 8 + pad_idx))
+	} else {
+		None
 	}
 }
 
@@ -99,56 +115,91 @@ impl ProtocolState {
 		Self::default()
 	}
 
+	fn threshold_for_pad(&self, pos: u8) -> u8 {
+		let override_thr = self.pad_velocity_overrides[pos as usize];
+		if override_thr > 0 { override_thr } else { self.pad_velocity_threshold }.clamp(1, 127)
+	}
+
+	fn maybe_trigger_pad(&mut self, pad_idx: u8, pos: u8, force: u8, events: &mut Vec<MiniLabEvent>) {
+		if self.active_pads[pos as usize] || self.active_shift_encoders[pad_idx as usize] {
+			return;
+		}
+		if force < self.threshold_for_pad(pos) {
+			return;
+		}
+		if self.shift_held {
+			self.active_shift_encoders[pad_idx as usize] = true;
+			events.push(MiniLabEvent::EncoderPress { index: pad_idx, pressed: true });
+		} else {
+			self.active_pads[pos as usize] = true;
+			events.push(MiniLabEvent::Pad { position: pos, pressed: true });
+		}
+	}
+
 	/// Decode a raw MIDI message into one or more logical MiniLab 3 events.
 	pub fn decode_message(&mut self, msg: &[u8]) -> Vec<MiniLabEvent> {
 		let mut events = Vec::new();
-		if msg.len() < 3 {
+		if msg.len() < 2 {
 			return events;
 		}
 
 		let status = msg[0];
 		let data1 = msg[1];
+
+		// Channel 10 Channel Pressure (2-byte message: [0xD9, pressure]) -> continuous pad force
+		if status == 0xD9 {
+			if let Some((pad_idx, pos)) = self.last_held_pad {
+				if self.held_pads[pos as usize] {
+					self.maybe_trigger_pad(pad_idx, pos, data1, &mut events);
+				}
+			}
+			return events;
+		}
+
+		if msg.len() < 3 {
+			return events;
+		}
 		let data2 = msg[2];
 
 		match status {
 			// Channel 10 Note On / Note Off -> Pads (Bank A: 36..=43, Bank B: 44..=51)
 			0x99 | 0x89 => {
 				let pressed = status == 0x99 && data2 > 0;
-				let pad_info = if (PAD_BANK_A_NOTE_START..PAD_BANK_A_NOTE_START + 8).contains(&data1) {
-					let pad_idx = data1 - PAD_BANK_A_NOTE_START;
-					Some((PadBank::A, pad_idx, pad_idx))
-				} else if (PAD_BANK_B_NOTE_START..PAD_BANK_B_NOTE_START + 8).contains(&data1) {
-					let pad_idx = data1 - PAD_BANK_B_NOTE_START;
-					Some((PadBank::B, pad_idx, 8 + pad_idx))
-				} else {
-					None
-				};
-
-				if let Some((bank, pad_idx, pos)) = pad_info {
+				if let Some((bank, pad_idx, pos)) = pad_note_info(data1) {
 					if self.bank != bank {
 						self.bank = bank;
 						events.push(MiniLabEvent::BankChanged { bank });
 					}
 					if pressed {
-						let override_thr = self.pad_velocity_overrides[pos as usize];
-						let threshold = if override_thr > 0 { override_thr } else { self.pad_velocity_threshold }.clamp(1, 127);
-						if data2 < threshold {
-							return events;
-						}
-						if self.shift_held {
-							self.active_shift_encoders[pad_idx as usize] = true;
-							events.push(MiniLabEvent::EncoderPress { index: pad_idx, pressed: true });
-						} else {
-							self.active_pads[pos as usize] = true;
-							events.push(MiniLabEvent::Pad { position: pos, pressed: true });
-						}
+						self.held_pads[pos as usize] = true;
+						self.active_pads[pos as usize] = false;
+						self.active_shift_encoders[pad_idx as usize] = false;
+						self.last_held_pad = Some((pad_idx, pos));
+						self.maybe_trigger_pad(pad_idx, pos, data2, &mut events);
 					} else {
+						self.held_pads[pos as usize] = false;
+						if self.last_held_pad == Some((pad_idx, pos)) {
+							self.last_held_pad = None;
+						}
 						if std::mem::take(&mut self.active_shift_encoders[pad_idx as usize]) {
 							events.push(MiniLabEvent::EncoderPress { index: pad_idx, pressed: false });
 						}
 						if std::mem::take(&mut self.active_pads[pos as usize]) {
 							events.push(MiniLabEvent::Pad { position: pos, pressed: false });
 						}
+					}
+				}
+			}
+
+			// Channel 10 Polyphonic Aftertouch -> continuous per-pad pressure
+			0xA9 => {
+				if let Some((bank, pad_idx, pos)) = pad_note_info(data1) {
+					if self.bank != bank {
+						self.bank = bank;
+						events.push(MiniLabEvent::BankChanged { bank });
+					}
+					if self.held_pads[pos as usize] {
+						self.maybe_trigger_pad(pad_idx, pos, data2, &mut events);
 					}
 				}
 			}
@@ -413,6 +464,20 @@ mod tests {
 		assert_eq!(state.decode_message(&[0x89, 36, 0]), vec![MiniLabEvent::Pad { position: 0, pressed: false }]);
 		assert_eq!(state.decode_message(&[0x99, 37, 25]), vec![MiniLabEvent::Pad { position: 1, pressed: true }]);
 		assert_eq!(state.decode_message(&[0x89, 37, 0]), vec![MiniLabEvent::Pad { position: 1, pressed: false }]);
+
+		// Continuous Polyphonic Aftertouch (0xA9) triggers a held pad once pressure crosses threshold (once only)
+		assert!(state.decode_message(&[0x99, 36, 40]).is_empty());
+		assert!(state.decode_message(&[0xA9, 36, 90]).is_empty());
+		assert_eq!(state.decode_message(&[0xA9, 36, 105]), vec![MiniLabEvent::Pad { position: 0, pressed: true }]);
+		assert!(state.decode_message(&[0xA9, 36, 127]).is_empty());
+		assert_eq!(state.decode_message(&[0x89, 36, 0]), vec![MiniLabEvent::Pad { position: 0, pressed: false }]);
+
+		// Continuous Channel Pressure (0xD9, 2-byte) also triggers the held pad once pressure crosses threshold
+		assert!(state.decode_message(&[0x99, 36, 30]).is_empty());
+		assert!(state.decode_message(&[0xD9, 80]).is_empty());
+		assert_eq!(state.decode_message(&[0xD9, 100]), vec![MiniLabEvent::Pad { position: 0, pressed: true }]);
+		assert!(state.decode_message(&[0xD9, 120]).is_empty());
+		assert_eq!(state.decode_message(&[0x89, 36, 0]), vec![MiniLabEvent::Pad { position: 0, pressed: false }]);
 	}
 
 	#[test]
