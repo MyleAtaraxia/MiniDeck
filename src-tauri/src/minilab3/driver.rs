@@ -212,15 +212,14 @@ pub async fn update_oled(line1: impl Into<String>, line2: impl Into<String>, pro
 	send_oled_internal(&mut state, line1.into(), line2.into(), progress, persistent);
 }
 
-/// Hook for fader changes (0..4, value 0..=127). PR 2 wires WASAPI/takeover here.
-pub async fn on_fader_change(_device_id: &str, fader_idx: u8, value: u8) {
-	let pct = ((value as u32 * 100) / 127) as u8;
-	update_oled(format!("Fader {}", fader_idx + 1), format!("{pct}%"), Some(value), false).await;
+/// Handle fader changes (0..4, value 0..=127) via WASAPI / soft takeover / dial adapter.
+pub async fn on_fader_change(device_id: &str, fader_idx: u8, value: u8) {
+	super::faders::on_fader_change(device_id, fader_idx, value).await;
 }
 
-/// Hook for 25 mini-key presses/releases (0..25). PR 2 wires global/override bindings here.
-pub async fn on_piano_key(_device_id: &str, key_idx: u8, pressed: bool) {
-	log::debug!("MiniLab 3 piano key {key_idx} {}", if pressed { "down" } else { "up" });
+/// Handle 25 mini-key presses/releases (0..25) via per-profile override or global binding.
+pub async fn on_piano_key(device_id: &str, key_idx: u8, pressed: bool) {
+	super::piano::on_piano_key(device_id, key_idx, pressed).await;
 }
 
 async fn get_bound_encoders() -> [bool; 8] {
@@ -547,6 +546,8 @@ pub async fn poll_device() {
 					log::error!("Failed to register MiniLab 3: {error}");
 				}
 			}
+			super::faders::on_profile_switched().await;
+			super::piano::on_device_connected(DEVICE_ID).await;
 			let active_profile = crate::store::profiles::DEVICE_STORES
 				.write()
 				.await
@@ -556,6 +557,7 @@ pub async fn poll_device() {
 		}
 		Some(false) => {
 			log::info!("Disconnected from {DEVICE_NAME}");
+			super::piano::on_device_disconnected(DEVICE_ID).await;
 			let _ = inbound::devices::deregister_device(
 				"",
 				inbound::PayloadEvent {

@@ -8,7 +8,8 @@ use tokio::fs::remove_dir_all;
 
 #[command]
 pub async fn create_instance(app: AppHandle, mut action: Action, context: Context) -> Result<Option<ActionInstance>, Error> {
-	if !action.controllers.contains(&context.controller) {
+	let required_controller = if context.controller == "PianoKey" { "Keypad" } else { &context.controller };
+	if !action.controllers.iter().any(|c| c == required_controller) {
 		return Ok(None);
 	}
 
@@ -69,6 +70,10 @@ pub async fn create_instance(app: AppHandle, mut action: Action, context: Contex
 		let slot = slot.clone();
 
 		save_profile_now(&context.device, &mut locks).await?;
+		drop(locks);
+		if context.controller == "PianoKey" {
+			crate::minilab3::piano::on_override_added(&context.device, context.position).await;
+		}
 		let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
 
 		Ok(slot)
@@ -187,6 +192,12 @@ pub async fn remove_instance(context: ActionContext) -> Result<(), Error> {
 		}
 		let _ = remove_dir_all(instance_images_dir(&instance.context)).await;
 		*slot = None;
+		save_profile_now(&context.device, &mut locks).await?;
+		drop(locks);
+		if context.controller == "PianoKey" {
+			crate::minilab3::piano::on_override_removed(&context.device, context.position).await;
+		}
+		return Ok(());
 	} else {
 		let children = instance.children.as_mut().unwrap();
 		for (index, child) in children.iter().enumerate() {

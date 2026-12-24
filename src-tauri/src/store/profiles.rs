@@ -273,6 +273,9 @@ pub fn get_device_profiles(device: &str) -> Result<Vec<String>, anyhow::Error> {
 			} else {
 				continue;
 			}
+			if id == crate::minilab3::piano::GLOBAL_PIANO_PROFILE {
+				continue;
+			}
 			profiles.push(id);
 		} else if entry.path().is_dir() {
 			let entries = fs::read_dir(entry.path())?;
