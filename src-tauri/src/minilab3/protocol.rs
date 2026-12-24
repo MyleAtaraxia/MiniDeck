@@ -50,13 +50,6 @@ impl PadBank {
 			Self::B => 8,
 		}
 	}
-
-	pub fn toggle(self) -> Self {
-		match self {
-			Self::A => Self::B,
-			Self::B => Self::A,
-		}
-	}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

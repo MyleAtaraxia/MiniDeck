@@ -225,11 +225,11 @@ pub async fn on_piano_key(_device_id: &str, key_idx: u8, pressed: bool) {
 
 async fn get_bound_encoders() -> [bool; 8] {
 	let mut bound = [false; 8];
-	let locks = crate::store::profiles::acquire_locks().await;
+	let mut locks = crate::store::profiles::acquire_locks_mut().await;
 	let Some(device) = DEVICES.get(DEVICE_ID) else {
 		return bound;
 	};
-	let selected = match crate::store::profiles::DEVICE_STORES.write().await.get_selected_profile(DEVICE_ID) {
+	let selected = match locks.device_stores.get_selected_profile(DEVICE_ID) {
 		Ok(p) => p,
 		Err(_) => return bound,
 	};
@@ -239,6 +239,25 @@ async fn get_bound_encoders() -> [bool; 8] {
 		}
 	}
 	bound
+}
+
+async fn get_slot_label(controller: &str, position: u8) -> Option<String> {
+	let mut locks = crate::store::profiles::acquire_locks_mut().await;
+	let device = DEVICES.get(DEVICE_ID)?;
+	let selected = locks.device_stores.get_selected_profile(DEVICE_ID).ok()?;
+	let store = locks.profile_stores.get_profile_store(&device, &selected).ok()?;
+	let slot = match controller {
+		"Encoder" => store.value.sliders.get(position as usize)?,
+		_ => store.value.keys.get(position as usize)?,
+	};
+	let instance = slot.as_ref()?;
+	let state = instance.states.get(instance.current_state as usize);
+	let label = state
+		.and_then(|s| s.text_override.as_deref())
+		.filter(|s| !s.trim().is_empty())
+		.or_else(|| state.map(|s| s.text.as_str()).filter(|s| !s.trim().is_empty()))
+		.or_else(|| (!instance.action.name.trim().is_empty()).then_some(instance.action.name.as_str()))?;
+	Some(label.trim().replace('\n', " "))
 }
 
 async fn switch_minilab3_profile(profile_id: &str) {
@@ -300,6 +319,11 @@ async fn handle_midi_event(event: MiniLabEvent) {
 
 	match event {
 		MiniLabEvent::Pad { position, pressed } => {
+			if pressed {
+				if let Some(label) = get_slot_label("Keypad", position).await {
+					update_oled(format!("Pad {}", (position % 8) + 1), label, None, false).await;
+				}
+			}
 			let res = if pressed {
 				inbound::devices::key_down(press(position)).await
 			} else {
@@ -310,6 +334,9 @@ async fn handle_midi_event(event: MiniLabEvent) {
 			}
 		}
 		MiniLabEvent::EncoderRotate { index, ticks } => {
+			if let Some(label) = get_slot_label("Encoder", index).await {
+				update_oled(label, format!("Dial {} ({:+})", index + 1, ticks), None, false).await;
+			}
 			if let Err(error) = inbound::devices::encoder_change(ticks_event(index, ticks)).await {
 				log::warn!("MiniLab 3 encoder rotate error: {error}");
 			}
@@ -359,22 +386,19 @@ async fn handle_midi_event(event: MiniLabEvent) {
 			if !pressed {
 				return;
 			}
-			let next_bank = {
+			let active_bank = {
 				let mut state = STATE.lock().await;
-				state.bank = state.bank.toggle();
-				let bank = state.bank;
-				emit_event("minilab3_bank_changed", BankChangedEvent { bank: bank.as_str().to_owned() });
 				if !state.shift_held {
 					let _ = sync_active_bank_leds(&mut state);
 				}
-				bank
+				state.bank
 			};
 			let current = crate::store::profiles::DEVICE_STORES
 				.write()
 				.await
 				.get_selected_profile(DEVICE_ID)
 				.unwrap_or_else(|_| "Default".to_owned());
-			update_oled(current, format!("Bank {}", next_bank.as_str()), None, true).await;
+			update_oled(current, format!("Bank {}", active_bank.as_str()), None, true).await;
 		}
 	}
 }
