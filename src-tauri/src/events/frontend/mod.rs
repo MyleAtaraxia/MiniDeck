@@ -121,3 +121,13 @@ pub async fn set_application_profiles(value: crate::application_watcher::Applica
 pub fn get_fonts() -> Vec<String> {
 	system_fonts::query_all()
 }
+
+#[command]
+pub async fn get_minilab3_status() -> crate::minilab3::MiniLab3Status {
+	crate::minilab3::get_status().await
+}
+
+#[command]
+pub async fn set_minilab3_paused(paused: bool) -> crate::minilab3::MiniLab3Status {
+	crate::minilab3::set_paused(paused).await
+}

@@ -15,4 +15,5 @@ export type ActionState = {
 	size: number;
 	stroke_size: number;
 	underline: boolean;
+	led_colour?: string | null;
 };

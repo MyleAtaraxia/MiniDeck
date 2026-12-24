@@ -6,5 +6,7 @@ export type DeviceInfo = {
 	encoders: number;
 	touchpoints: number;
 	infobars: number;
+	faders: number;
+	piano_keys: number;
 	type: number;
 };

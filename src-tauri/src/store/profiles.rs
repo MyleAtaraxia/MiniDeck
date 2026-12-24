@@ -38,6 +38,8 @@ impl ProfileStores {
 				keys: Vec::new(),
 				sliders: Vec::new(),
 				infobars: Vec::new(),
+				faders: Vec::new(),
+				piano_keys: Vec::new(),
 
 				stale: false,
 			};
@@ -46,6 +48,8 @@ impl ProfileStores {
 			store.value.keys.resize((device.rows * device.columns + device.touchpoints) as usize, None);
 			store.value.sliders.resize(device.encoders as usize, None);
 			store.value.infobars.resize(device.infobars as usize, None);
+			store.value.faders.resize(device.faders as usize, None);
+			store.value.piano_keys.resize(device.piano_keys as usize, None);
 
 			let categories = crate::shared::CATEGORIES.read().await;
 			let actions = categories.values().flat_map(|v| v.actions.iter()).collect::<Vec<_>>();
@@ -55,7 +59,14 @@ impl ProfileStores {
 				instance.action.plugin == "opendeck"
 					|| (plugins_dir.join(&instance.action.plugin).exists() && (!registered.contains(&instance.action.plugin) || actions.iter().any(|v| v.uuid == instance.action.uuid)))
 			};
-			for slot in store.value.keys.iter_mut().chain(store.value.sliders.iter_mut()).chain(store.value.infobars.iter_mut()) {
+			for slot in store
+				.value
+				.keys
+				.iter_mut()
+				.chain(store.value.sliders.iter_mut())
+				.chain(store.value.infobars.iter_mut())
+				.chain(store.value.piano_keys.iter_mut())
+			{
 				if let Some(instance) = slot {
 					if !keep_instance(instance) {
 						*slot = None;
@@ -173,7 +184,15 @@ impl ProfileStores {
 	pub fn all_from_plugin(&self, plugin: &str) -> Vec<crate::shared::ActionContext> {
 		let mut all = vec![];
 		for store in self.stores.values() {
-			for instance in store.value.keys.iter().chain(&store.value.sliders).chain(&store.value.infobars).flatten() {
+			for instance in store
+				.value
+				.keys
+				.iter()
+				.chain(&store.value.sliders)
+				.chain(&store.value.infobars)
+				.chain(&store.value.piano_keys)
+				.flatten()
+			{
 				if instance.action.plugin == plugin {
 					all.push(instance.context.clone());
 				} else if let Some(children) = &instance.children {
@@ -318,6 +337,7 @@ pub async fn get_slot<'a>(context: &crate::shared::Context, locks: &'a Locks<'_>
 	let configured = match &context.controller[..] {
 		"Encoder" => store.value.sliders.get(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
 		"Infobar" => store.value.infobars.get(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
+		"PianoKey" => store.value.piano_keys.get(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
 		_ => store.value.keys.get(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
 	};
 
@@ -331,6 +351,7 @@ pub async fn get_slot_mut<'a>(context: &crate::shared::Context, locks: &'a mut L
 	let configured = match &context.controller[..] {
 		"Encoder" => store.value.sliders.get_mut(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
 		"Infobar" => store.value.infobars.get_mut(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
+		"PianoKey" => store.value.piano_keys.get_mut(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
 		_ => store.value.keys.get_mut(context.position as usize).ok_or_else(|| anyhow!("index out of bounds"))?,
 	};
 
