@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod driver;
 pub mod faders;
+pub mod hud;
 pub mod piano;
 pub mod protocol;
 

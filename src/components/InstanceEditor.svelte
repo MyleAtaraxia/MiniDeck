@@ -56,6 +56,25 @@
 
 	let canvas: HTMLCanvasElement;
 	$: renderImage(canvas, null, instance.states[state], instance.action.states[state]?.image ?? instance.action.icon, false, false, true, false, false, 0);
+
+	$: contextParts = instance.context.split(".");
+	$: isMiniLabPad = contextParts[0]?.startsWith("ml3-") && contextParts[2] === "Keypad";
+
+	async function setPadLedColour(colour: string | null) {
+		instance.states[state].led_colour = colour;
+		instance = instance;
+		window.dispatchEvent(new CustomEvent("minilab3-led-updated"));
+		await invoke("set_state", { context: instance.context, index: state, state: instance.states[state] });
+		if (isMiniLabPad && state === instance.current_state) {
+			const context = {
+				device: contextParts[0],
+				profile: contextParts[1],
+				controller: contextParts[2],
+				position: parseInt(contextParts[3], 10),
+			};
+			await invoke("update_image", { context, image: canvas ? canvas.toDataURL("image/png") : null });
+		}
+	}
 </script>
 
 <svelte:window
@@ -298,6 +317,27 @@
 					id="editor-size"
 				/>
 			</div>
+			{#if isMiniLabPad}
+				<div class="flex flex-row items-center pt-1 border-t border-neutral-600 space-x-2">
+					<label for="editor-led-colour" class="text-sm">Hardware Pad LED Color</label>
+					<input
+						id="editor-led-colour"
+						type="color"
+						value={instance.states[state].led_colour ?? "#ffffff"}
+						on:input={(event) => setPadLedColour(event.currentTarget.value)}
+						class="px-0.5 bg-neutral-600 border border-neutral-500 rounded-lg"
+					/>
+					<button
+						type="button"
+						on:click={() => setPadLedColour(null)}
+						class="px-2 py-0.5 text-xs bg-neutral-600 hover:bg-neutral-500 transition-colors border border-neutral-500 rounded-lg {instance.states[state].led_colour == null
+							? 'ring-1 ring-blue-400 text-white'
+							: 'text-neutral-300'}"
+					>
+						Auto (from icon)
+					</button>
+				</div>
+			{/if}
 		</div>
 	</div>
 </div>

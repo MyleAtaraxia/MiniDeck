@@ -166,7 +166,8 @@
 		.filter(nonNull)
 		.reduce((prev, current) => prev.concat(current.children ? [current, ...current.children] : current), [] as ActionInstance[])
 		.concat(profile.sliders.filter(nonNull))
-		.concat(profile.infobars.filter(nonNull));
+		.concat(profile.infobars.filter(nonNull))
+		.concat((profile.piano_keys ?? []).filter(nonNull));
 
 	listen("plugin_reloaded", ({ payload }: { payload: string }) => {
 		for (const instance of instances) {
