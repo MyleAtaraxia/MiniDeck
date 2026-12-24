@@ -136,6 +136,20 @@ pub async fn get_global_keys(device_id: &str) -> Result<Vec<Option<ActionInstanc
 	Ok(store.value.0.clone())
 }
 
+async fn is_position_overridden(device_id: &str, position: u8) -> bool {
+	let mut locks = crate::store::profiles::acquire_locks_mut().await;
+	let Some(device) = DEVICES.get(device_id) else {
+		return false;
+	};
+	let Ok(selected) = locks.device_stores.get_selected_profile(device_id) else {
+		return false;
+	};
+	let Ok(store) = locks.profile_stores.get_profile_store(&device, &selected) else {
+		return false;
+	};
+	store.value.piano_keys.get(position as usize).is_some_and(Option::is_some)
+}
+
 pub async fn set_global_key(device_id: &str, position: u8, action: Action) -> Result<Option<ActionInstance>> {
 	if position as usize >= PIANO_KEY_COUNT {
 		bail!("piano key position {position} out of bounds (0..{PIANO_KEY_COUNT})");
@@ -171,11 +185,13 @@ pub async fn set_global_key(device_id: &str, position: u8, action: Action) -> Re
 		previous
 	};
 
-	if let Some(prev) = old {
-		emit_disappear(&prev).await;
-	}
-	if DEVICES.contains_key(device_id) {
-		emit_appear(&instance).await;
+	if !is_position_overridden(device_id, position).await {
+		if let Some(prev) = old {
+			emit_disappear(&prev).await;
+		}
+		if DEVICES.contains_key(device_id) {
+			emit_appear(&instance).await;
+		}
 	}
 
 	Ok(Some(instance))
@@ -195,7 +211,9 @@ pub async fn remove_global_key(device_id: &str, position: u8) -> Result<()> {
 	};
 
 	if let Some(prev) = old {
-		emit_disappear(&prev).await;
+		if !is_position_overridden(device_id, position).await {
+			emit_disappear(&prev).await;
+		}
 	}
 
 	Ok(())
