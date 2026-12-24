@@ -35,6 +35,7 @@ pub async fn register_device(uuid: &str, mut event: PayloadEvent<crate::shared::
 			.flatten()
 			.chain(profile.value.sliders.iter().flatten())
 			.chain(profile.value.infobars.iter().flatten())
+			.chain(profile.value.piano_keys.iter().flatten())
 		{
 			let _ = crate::events::outbound::will_appear::will_appear(instance).await;
 		}
@@ -68,6 +69,7 @@ pub async fn deregister_device(uuid: &str, event: PayloadEvent<String>) -> Resul
 			.flatten()
 			.chain(profile.value.sliders.iter().flatten())
 			.chain(profile.value.infobars.iter().flatten())
+			.chain(profile.value.piano_keys.iter().flatten())
 		{
 			let _ = crate::events::outbound::will_appear::will_disappear(instance, false).await;
 		}

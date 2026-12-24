@@ -37,15 +37,18 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	}
 
 	let selected_profile = locks.device_stores.get_selected_profile(&device)?;
+	let mut old_piano_overrides = Vec::new();
 
 	if selected_profile != id {
 		let old_profile = &locks.profile_stores.get_profile_store(&DEVICES.get(&device).unwrap(), &selected_profile)?.value;
+		old_piano_overrides = old_profile.piano_keys.iter().map(|s| s.is_some()).collect();
 		for instance in old_profile
 			.keys
 			.iter()
 			.flatten()
 			.chain(&mut old_profile.sliders.iter().flatten())
 			.chain(&mut old_profile.infobars.iter().flatten())
+			.chain(&mut old_profile.piano_keys.iter().flatten())
 		{
 			if !matches!(instance.action.uuid.as_str(), "opendeck.multiaction" | "opendeck.toggleaction") {
 				let _ = crate::events::outbound::will_appear::will_disappear(instance, false).await;
@@ -61,12 +64,14 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	// We must use the mutable version of get_profile_store in order to create the store if it does not exist.
 	let store = locks.profile_stores.get_profile_store_mut(&DEVICES.get(&device).unwrap(), &id).await?;
 	let new_profile = &store.value;
+	let new_piano_overrides = new_profile.piano_keys.iter().map(|s| s.is_some()).collect::<Vec<_>>();
 	for instance in new_profile
 		.keys
 		.iter()
 		.flatten()
 		.chain(&mut new_profile.sliders.iter().flatten())
 		.chain(&mut new_profile.infobars.iter().flatten())
+		.chain(&mut new_profile.piano_keys.iter().flatten())
 	{
 		if !matches!(instance.action.uuid.as_str(), "opendeck.multiaction" | "opendeck.toggleaction") {
 			let _ = crate::events::outbound::will_appear::will_appear(instance).await;
@@ -78,7 +83,16 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	}
 	store.save()?;
 
+	let changed = selected_profile != id;
 	locks.device_stores.set_selected_profile(&device, id)?;
+	drop(locks);
+
+	if device.starts_with("ml3-") {
+		crate::minilab3::faders::on_profile_switched().await;
+		if changed {
+			crate::minilab3::piano::on_profile_switched(&device, &old_piano_overrides, &new_piano_overrides).await;
+		}
+	}
 
 	Ok(())
 }

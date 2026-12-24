@@ -131,3 +131,43 @@ pub async fn get_minilab3_status() -> crate::minilab3::MiniLab3Status {
 pub async fn set_minilab3_paused(paused: bool) -> crate::minilab3::MiniLab3Status {
 	crate::minilab3::set_paused(paused).await
 }
+
+#[command]
+pub async fn set_fader_binding(device: String, profile: String, position: u8, binding: Option<crate::shared::FaderBinding>) -> Result<(), Error> {
+	let mut locks = crate::store::profiles::acquire_locks_mut().await;
+	let Some(dev) = DEVICES.get(&device) else {
+		return Err(Error::new(format!("device {device} not found")));
+	};
+	let store = locks.profile_stores.get_profile_store_mut(&dev, &profile).await?;
+	let Some(slot) = store.value.faders.get_mut(position as usize) else {
+		return Err(Error::new(format!("fader position {position} out of bounds")));
+	};
+	*slot = binding;
+	store.save()?;
+	drop(locks);
+	crate::minilab3::faders::on_binding_changed(position).await;
+	Ok(())
+}
+
+#[command]
+pub async fn get_audio_sessions() -> Result<Vec<String>, Error> {
+	let sessions = tokio::task::spawn_blocking(crate::minilab3::audio::list_audio_sessions)
+		.await
+		.map_err(|e| Error::new(e.to_string()))??;
+	Ok(sessions)
+}
+
+#[command]
+pub async fn get_global_piano_keys(device: String) -> Result<Vec<Option<crate::shared::ActionInstance>>, Error> {
+	Ok(crate::minilab3::piano::get_global_keys(&device).await?)
+}
+
+#[command]
+pub async fn set_global_piano_key(device: String, position: u8, action: crate::shared::Action) -> Result<Option<crate::shared::ActionInstance>, Error> {
+	Ok(crate::minilab3::piano::set_global_key(&device, position, action).await?)
+}
+
+#[command]
+pub async fn remove_global_piano_key(device: String, position: u8) -> Result<(), Error> {
+	Ok(crate::minilab3::piano::remove_global_key(&device, position).await?)
+}
