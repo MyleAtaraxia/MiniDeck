@@ -91,6 +91,8 @@ async fn main() {
 			frontend::get_global_piano_keys,
 			frontend::set_global_piano_key,
 			frontend::remove_global_piano_key,
+			minilab3::hud::show_hud,
+			minilab3::hud::hide_hud,
 			frontend::instances::create_instance,
 			frontend::instances::move_instance,
 			frontend::instances::remove_instance,
@@ -238,6 +240,7 @@ If you have already donated, thank you so much for your support!"#,
 			application_watcher::init_application_watcher();
 			device_sleep::init_device_sleep();
 			power_events::init_power_events();
+			minilab3::hud::init_hud(app.handle());
 
 			let label = IconMenuItemBuilder::with_id("label", PRODUCT_NAME)
 				.icon(app.default_window_icon().unwrap().clone())

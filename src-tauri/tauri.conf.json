@@ -58,6 +58,21 @@
 				"minHeight": 600,
 				"center": true,
 				"dragDropEnabled": false
+			},
+			{
+				"label": "hud",
+				"title": "MiniDeck HUD",
+				"url": "/hud",
+				"width": 720,
+				"height": 150,
+				"resizable": false,
+				"decorations": false,
+				"transparent": true,
+				"alwaysOnTop": true,
+				"skipTaskbar": true,
+				"visible": false,
+				"focus": false,
+				"shadow": false
 			}
 		],
 		"security": {

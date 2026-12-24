@@ -6,6 +6,7 @@
 	import type { CopiedItem } from "$lib/propertyInspector";
 
 	import Key from "./Key.svelte";
+	import MiniLab3View from "./MiniLab3View.svelte";
 
 	import { t } from "$lib/i18n";
 	import { inspectedInstance, inspectedParentAction } from "$lib/propertyInspector";
@@ -184,6 +185,9 @@
 </script>
 
 {#key device}
+	{#if device.id.startsWith("ml3-")}
+		<MiniLab3View bind:device bind:profile bind:selectedDevice />
+	{:else}
 	<span id="grid-description" class="sr-only">{$t("device_view.grid_description")}</span>
 	<div
 		class="flex flex-col justify-center grow px-16 py-6 overflow-auto"
@@ -272,6 +276,7 @@
 			{/each}
 		</div>
 	</div>
+	{/if}
 {/key}
 
 <style>

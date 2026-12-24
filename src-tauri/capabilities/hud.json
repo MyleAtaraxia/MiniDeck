@@ -1,0 +1,6 @@
+{
+	"identifier": "hud",
+	"local": true,
+	"windows": ["hud"],
+	"permissions": ["core:default"]
+}
