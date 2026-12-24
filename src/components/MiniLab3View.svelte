@@ -63,6 +63,14 @@
 	let globalPianoUnavailable = false;
 	let selectedPianoKey: number | null = null;
 	let pianoError: string | null = null;
+	let dropNotice: string | null = null;
+	let dropNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function showDropNotice(message: string) {
+		dropNotice = message;
+		if (dropNoticeTimer) clearTimeout(dropNoticeTimer);
+		dropNoticeTimer = setTimeout(() => (dropNotice = null), 3000);
+	}
 
 	const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 	const BLACK_SEMITONES = new Set([1, 3, 6, 8, 10]);
@@ -96,27 +104,41 @@
 	const BLACK_KEYS = PIANO_KEYS.filter((k) => k.isBlack);
 
 	const unlisteners: UnlistenFn[] = [];
+	let destroyed = false;
+
+	function registerUnlisten(fn: UnlistenFn) {
+		if (destroyed) {
+			fn();
+		} else {
+			unlisteners.push(fn);
+		}
+	}
 
 	onMount(async () => {
 		try {
-			status = await invoke<MiniLab3Status>("get_minilab3_status");
+			const nextStatus = await invoke<MiniLab3Status>("get_minilab3_status");
+			if (!destroyed) status = nextStatus;
 		} catch {}
 
-		await loadGlobalPianoKeys();
+		if (!destroyed) await loadGlobalPianoKeys();
 
 		const onLedUpdated = () => {
 			profile = profile;
 		};
 		window.addEventListener("minilab3-led-updated", onLedUpdated);
-		unlisteners.push(() => window.removeEventListener("minilab3-led-updated", onLedUpdated));
+		registerUnlisten(() => window.removeEventListener("minilab3-led-updated", onLedUpdated));
 
-		unlisteners.push(
+		registerUnlisten(
 			await listen<MiniLab3Status>("minilab3_status", ({ payload }) => {
 				status = payload;
 			}),
+		);
+		registerUnlisten(
 			await listen<OledUpdateEvent>("minilab3_oled_update", ({ payload }) => {
 				oled = payload;
 			}),
+		);
+		registerUnlisten(
 			await listen<BankChangedEvent>("minilab3_bank_changed", ({ payload }) => {
 				activeBank = payload.bank === "B" ? "B" : "A";
 			}),
@@ -124,6 +146,8 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
+		if (dropNoticeTimer) clearTimeout(dropNoticeTimer);
 		for (const unlisten of unlisteners) unlisten();
 	});
 
@@ -185,10 +209,23 @@
 		const array = slotArrayFor(controller);
 		if (dataTransfer?.getData("action")) {
 			const action: Action = JSON.parse(dataTransfer.getData("action"));
-			if (array[position]) return;
+			if (array[position]) {
+				showDropNotice("Slot already has an action — right-click to delete it first.");
+				return;
+			}
 			const create: InstanceRequest = () => invoke("create_instance", { context, action });
-			array[position] = await withLatestState(context, create);
+			const created = await withLatestState(context, create);
+			if (!created) {
+				showDropNotice(
+					controller === "Encoder"
+						? `"${action.name}" does not support Rotary Encoders (dial actions only).`
+						: `"${action.name}" is not compatible with this control.`,
+				);
+				return;
+			}
+			array[position] = created;
 			profile = profile;
+			$inspectedInstance = created.context;
 		} else if (dataTransfer?.getData("controller")) {
 			const oldController = dataTransfer.getData("controller");
 			const oldArray = slotArrayFor(oldController);
@@ -200,6 +237,7 @@
 				array[position] = response;
 				oldArray[oldPosition] = null;
 				profile = profile;
+				$inspectedInstance = response.context;
 			}
 		}
 	}
@@ -368,14 +406,16 @@
 		selectedPianoKey = index;
 		pianoError = null;
 		const override = profile.piano_keys?.[index] ?? null;
+		const globalSlot = globalPianoKeys[index] ?? null;
 		if (pianoEditMode === "override") {
 			if (override) {
 				$inspectedInstance = override.context;
+			} else if (globalSlot) {
+				$inspectedInstance = globalSlot.context;
 			} else {
 				$inspectedInstance = { device: device.id, profile: profile.id, controller: "PianoKey", position: index };
 			}
 		} else {
-			const globalSlot = globalPianoKeys[index] ?? null;
 			$inspectedInstance = globalSlot ? globalSlot.context : null;
 		}
 	}
@@ -398,9 +438,15 @@
 				position: index,
 				action,
 			});
+			if (!created) {
+				showDropNotice(`"${action.name}" is not compatible with piano keys.`);
+				return;
+			}
 			globalPianoKeys[index] = created;
 			globalPianoKeys = globalPianoKeys;
 			selectedPianoKey = index;
+			window.dispatchEvent(new CustomEvent("minilab3-global-piano-updated"));
+			$inspectedInstance = created.context;
 		} catch (error) {
 			pianoError = String(error);
 		}
@@ -421,6 +467,8 @@
 				await invoke("remove_global_piano_key", { device: device.id, position: index });
 				globalPianoKeys[index] = null;
 				globalPianoKeys = globalPianoKeys;
+				window.dispatchEvent(new CustomEvent("minilab3-global-piano-updated"));
+				$inspectedInstance = null;
 			}
 		} catch (error) {
 			pianoError = String(error);
@@ -441,10 +489,15 @@
 
 <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
 <div
-	class="flex flex-col grow px-6 py-4 overflow-auto gap-4 select-none"
+	class="flex flex-col grow px-4 py-2.5 overflow-auto gap-2.5 select-none"
 	class:hidden={$inspectedParentAction || selectedDevice != device.id}
 	on:click={() => inspectedInstance.set(null)}
 >
+	{#if dropNotice}
+		<div class="px-3 py-1.5 text-xs text-amber-200 bg-amber-900/50 border border-amber-500/40 rounded-lg max-w-5xl w-full mx-auto">
+			{dropNotice}
+		</div>
+	{/if}
 	<!-- Top Status Bar -->
 	<div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-neutral-900 border border-neutral-700 rounded-xl">
 		<div class="flex items-center gap-2.5">
@@ -484,7 +537,7 @@
 	</div>
 
 	<!-- Chassis -->
-	<div class="flex flex-col gap-4 p-4 bg-neutral-900/90 border border-neutral-700 rounded-2xl shadow-lg max-w-5xl w-full mx-auto">
+	<div class="flex flex-col gap-3 p-3 bg-neutral-900/90 border border-neutral-700 rounded-2xl shadow-lg max-w-5xl w-full mx-auto">
 		<!-- Top Section: OLED + Encoders + Faders -->
 		<div class="grid grid-cols-1 lg:grid-cols-[200px_1fr_240px] gap-4 items-stretch">
 			<!-- Top-Left: OLED Preview & Main Knob Area -->
@@ -749,7 +802,7 @@
 			</div>
 
 			<div class="grid grid-cols-4 sm:grid-cols-8 gap-2 place-items-center">
-				{#each { length: 8 } as _, i}
+				{#each { length: 8 } as _, i (bankOffset + i)}
 					{@const pos = bankOffset + i}
 					{@const led = padLedColour(profile.keys, pos)}
 					<div class="flex flex-col items-center gap-1">
@@ -811,7 +864,7 @@
 			</div>
 
 			<!-- Keyboard Visual -->
-			<div class="relative w-full h-28 bg-neutral-950 rounded-lg border border-neutral-700 overflow-hidden">
+			<div class="relative w-full h-24 bg-neutral-950 rounded-lg border border-neutral-700 overflow-hidden">
 				<!-- 15 White Keys -->
 				<div class="flex w-full h-full">
 					{#each WHITE_KEYS as key}

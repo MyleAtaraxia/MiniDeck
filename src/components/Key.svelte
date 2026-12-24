@@ -16,8 +16,25 @@
 	import { settings } from "$lib/settings";
 
 	import { invoke } from "@tauri-apps/api/core";
-	import { listen } from "@tauri-apps/api/event";
-	import { tick } from "svelte";
+	import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+	import { onDestroy, tick } from "svelte";
+
+	function sameContext(a: Context | null | undefined, b: Context | null | undefined): boolean {
+		return !!a && !!b && a.device === b.device && a.profile === b.profile && a.controller === b.controller && a.position === b.position;
+	}
+
+	let destroyed = false;
+	const unlisteners: UnlistenFn[] = [];
+	function trackListen<T>(event: string, handler: (event: { payload: T }) => void) {
+		listen<T>(event, handler).then((fn) => {
+			if (destroyed) fn();
+			else unlisteners.push(fn);
+		});
+	}
+	onDestroy(() => {
+		destroyed = true;
+		for (const fn of unlisteners) fn();
+	});
 
 	export let context: Context | null;
 	export let label: string = "";
@@ -50,12 +67,12 @@
 		}
 	}
 
-	listen("update_state", ({ payload }: { payload: { context: string; contents: ActionInstance | null } }) => {
+	trackListen<{ context: string; contents: ActionInstance | null }>("update_state", ({ payload }) => {
 		if (payload.context == slot?.context) slot = payload.contents;
 	});
 
-	listen("key_moved", ({ payload }: { payload: { context: Context; pressed: boolean } }) => {
-		if (JSON.stringify(context) == JSON.stringify(payload.context)) pressed = payload.pressed;
+	trackListen<{ context: Context; pressed: boolean }>("key_moved", ({ payload }) => {
+		if (sameContext(context, payload.context)) pressed = payload.pressed;
 	});
 
 	function select(event: MouseEvent | KeyboardEvent) {
@@ -132,14 +149,14 @@
 	let showAlert: boolean = false;
 	let showOk: boolean = false;
 	let timeouts: number[] = [];
-	listen("show_alert", ({ payload }: { payload: string }) => {
+	trackListen<string>("show_alert", ({ payload }) => {
 		if (!slot || payload != slot.context) return;
 		timeouts.forEach(clearTimeout);
 		showOk = false;
 		showAlert = true;
 		timeouts.push(setTimeout(() => (showAlert = false), 1.5e3));
 	});
-	listen("show_ok", ({ payload }: { payload: string }) => {
+	trackListen<string>("show_ok", ({ payload }) => {
 		if (!slot || payload != slot.context) return;
 		timeouts.forEach(clearTimeout);
 		showAlert = false;
@@ -233,11 +250,13 @@
 	{/if}
 </div>
 
-{#if $openContextMenu && $openContextMenu?.context == context}
+{#if $openContextMenu && sameContext($openContextMenu.context, context)}
+	<!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
 	<div
 		bind:this={contextMenuEl}
-		class="absolute w-32 font-semibold text-sm text-neutral-300 bg-neutral-700 border border-neutral-600 rounded-lg divide-y divide-neutral-600! z-10"
-		style={`left: ${$openContextMenu.x}px; top: ${$openContextMenu.y}px;`}
+		on:click|stopPropagation
+		class="fixed w-32 font-semibold text-sm text-neutral-300 bg-neutral-700 border border-neutral-600 rounded-lg divide-y divide-neutral-600! shadow-xl z-40"
+		style={`left: ${Math.min($openContextMenu.x, window.innerWidth - 140)}px; top: ${Math.min($openContextMenu.y, window.innerHeight - 160)}px;`}
 	>
 		{#if !slot}
 			<button class="flex flex-row items-center w-full p-2 hover:bg-neutral-600 transition-colors rounded-lg cursor-pointer" on:click|stopPropagation={paste}>

@@ -184,9 +184,9 @@
 	}
 </script>
 
-{#key device}
+{#key device.id}
 	{#if device.id.startsWith("ml3-")}
-		<MiniLab3View bind:device bind:profile bind:selectedDevice />
+		<MiniLab3View {device} bind:profile {selectedDevice} />
 	{:else}
 	<span id="grid-description" class="sr-only">{$t("device_view.grid_description")}</span>
 	<div

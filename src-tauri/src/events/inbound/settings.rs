@@ -10,6 +10,13 @@ pub(crate) fn valid_plugin_id(id: &str) -> bool {
 }
 
 pub async fn set_settings(event: super::ContextAndPayloadEvent<serde_json::Value>, from_property_inspector: bool) -> Result<(), anyhow::Error> {
+	if event.context.profile == crate::minilab3::piano::GLOBAL_PIANO_PROFILE {
+		if let Some(instance) = crate::minilab3::piano::set_global_instance_settings(&event.context, event.payload).await? {
+			outbound::did_receive_settings(&instance, !from_property_inspector).await?;
+		}
+		return Ok(());
+	}
+
 	let mut locks = acquire_locks_mut().await;
 
 	if let Some(instance) = get_instance_mut(&event.context, &mut locks).await? {
@@ -22,6 +29,13 @@ pub async fn set_settings(event: super::ContextAndPayloadEvent<serde_json::Value
 }
 
 pub async fn get_settings(event: super::ContextEvent, from_property_inspector: bool) -> Result<(), anyhow::Error> {
+	if event.context.profile == crate::minilab3::piano::GLOBAL_PIANO_PROFILE {
+		if let Some(instance) = crate::minilab3::piano::get_global_instance(&event.context).await {
+			outbound::did_receive_settings(&instance, from_property_inspector).await?;
+		}
+		return Ok(());
+	}
+
 	let locks = acquire_locks().await;
 
 	if let Some(instance) = get_instance(&event.context, &locks).await? {

@@ -5,7 +5,7 @@
 	import { renderImage, resizeImage } from "$lib/rendererHelper";
 
 	import { invoke } from "@tauri-apps/api/core";
-	import { onMount } from "svelte";
+	import { onMount, tick } from "svelte";
 
 	export let instance: ActionInstance;
 	export let showEditor: boolean;
@@ -52,7 +52,8 @@
 		italic = instance.states[state].style.includes("Italic");
 	}
 	$: update(instance);
-	$: invoke("set_state", { context: instance.context, index: state, state: instance.states[state] });
+	let savingState: Promise<unknown> = Promise.resolve();
+	$: savingState = invoke("set_state", { context: instance.context, index: state, state: instance.states[state] });
 
 	let canvas: HTMLCanvasElement;
 	$: renderImage(canvas, null, instance.states[state], instance.action.states[state]?.image ?? instance.action.icon, false, false, true, false, false, 0);
@@ -64,7 +65,8 @@
 		instance.states[state].led_colour = colour;
 		instance = instance;
 		window.dispatchEvent(new CustomEvent("minilab3-led-updated"));
-		await invoke("set_state", { context: instance.context, index: state, state: instance.states[state] });
+		await tick();
+		await savingState;
 		if (isMiniLabPad && state === instance.current_state) {
 			const context = {
 				device: contextParts[0],
@@ -83,7 +85,9 @@
 	}}
 />
 
-<div class="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 p-2 text-neutral-300 bg-neutral-700 border border-neutral-600 rounded-lg z-10">
+<!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
+<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40" on:click|stopPropagation={() => (showEditor = false)}>
+<div class="p-2 text-neutral-300 bg-neutral-700 border border-neutral-600 rounded-lg shadow-2xl" on:click|stopPropagation>
 	<div class="flex flex-row">
 		<div class="select-wrapper m-1 w-full">
 			<select class="w-full bg-neutral-600! border-neutral-500!" bind:value={state} aria-label={$t("instance_editor.state")}>
@@ -340,4 +344,5 @@
 			{/if}
 		</div>
 	</div>
+</div>
 </div>

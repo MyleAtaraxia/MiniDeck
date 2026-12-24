@@ -9,6 +9,7 @@
 
 	import { invoke } from "@tauri-apps/api/core";
 	import { listen } from "@tauri-apps/api/event";
+	import { onDestroy, onMount } from "svelte";
 
 	let iframes: { [context: string]: HTMLIFrameElement } = {};
 	let iframeContainer: HTMLDivElement;
@@ -17,6 +18,26 @@
 
 	export let device: DeviceInfo;
 	export let profile: Profile;
+
+	let globalPianoKeys: (ActionInstance | null)[] = [];
+	async function loadGlobalPianoKeys(deviceId: string) {
+		if (!deviceId.startsWith("ml3-")) {
+			globalPianoKeys = [];
+			return;
+		}
+		try {
+			globalPianoKeys = await invoke<(ActionInstance | null)[]>("get_global_piano_keys", { device: deviceId });
+		} catch {
+			globalPianoKeys = [];
+		}
+	}
+	$: if (device?.id) loadGlobalPianoKeys(device.id);
+
+	const onGlobalPianoUpdated = () => {
+		if (device?.id) loadGlobalPianoKeys(device.id);
+	};
+	onMount(() => window.addEventListener("minilab3-global-piano-updated", onGlobalPianoUpdated));
+	onDestroy(() => window.removeEventListener("minilab3-global-piano-updated", onGlobalPianoUpdated));
 
 	async function iframeOnLoad(event: Event, instance: ActionInstance) {
 		const iframe = iframes[instance.context] ?? event.target;
@@ -48,7 +69,7 @@
 						payload: {
 							settings: instance.settings,
 							coordinates,
-							controller: split[2],
+							controller: split[2] === "PianoKey" ? "Keypad" : split[2],
 							state: instance.current_state,
 							isInMultiAction: parseInt(split[4]) != 0,
 						},
@@ -65,9 +86,9 @@
 			iframe.style.position = "";
 			iframe.style.left = "";
 			iframe.style.top = "";
-			iframe.style.width = "100%";
-			iframe.style.height = "100%";
-			iframe.style.display = $inspectedInstance == context ? "block" : "none";
+			iframe.style.width = "";
+			iframe.style.height = "";
+			iframe.style.display = "";
 			iframe.contentWindow?.postMessage({ event: "windowClosed" }, getWebserverUrl());
 		}
 
@@ -167,7 +188,8 @@
 		.reduce((prev, current) => prev.concat(current.children ? [current, ...current.children] : current), [] as ActionInstance[])
 		.concat(profile.sliders.filter(nonNull))
 		.concat(profile.infobars.filter(nonNull))
-		.concat((profile.piano_keys ?? []).filter(nonNull));
+		.concat((profile.piano_keys ?? []).filter(nonNull))
+		.concat(globalPianoKeys.filter(nonNull));
 
 	listen("plugin_reloaded", ({ payload }: { payload: string }) => {
 		for (const instance of instances) {

@@ -136,6 +136,45 @@ pub async fn get_global_keys(device_id: &str) -> Result<Vec<Option<ActionInstanc
 	Ok(store.value.0.clone())
 }
 
+pub async fn get_global_instance(context: &ActionContext) -> Option<ActionInstance> {
+	if context.profile != GLOBAL_PIANO_PROFILE {
+		return None;
+	}
+	let mut stores = GLOBAL_STORES.write().await;
+	let store = ensure_global_store(&mut stores, &context.device).ok()?;
+	let instance = store.value.0.get(context.position as usize)?.as_ref()?;
+	if context.index == 0 {
+		Some(instance.clone())
+	} else {
+		instance.children.as_ref()?.get((context.index - 1) as usize).cloned()
+	}
+}
+
+pub async fn set_global_instance_settings(context: &ActionContext, settings: serde_json::Value) -> Result<Option<ActionInstance>> {
+	if context.profile != GLOBAL_PIANO_PROFILE {
+		return Ok(None);
+	}
+	let mut stores = GLOBAL_STORES.write().await;
+	let store = ensure_global_store(&mut stores, &context.device)?;
+	let Some(slot) = store.value.0.get_mut(context.position as usize) else {
+		return Ok(None);
+	};
+	let Some(instance) = slot.as_mut() else {
+		return Ok(None);
+	};
+	let target = if context.index == 0 {
+		instance
+	} else if let Some(child) = instance.children.as_mut().and_then(|c| c.get_mut((context.index - 1) as usize)) {
+		child
+	} else {
+		return Ok(None);
+	};
+	target.settings = settings;
+	let updated = target.clone();
+	store.save()?;
+	Ok(Some(updated))
+}
+
 async fn is_position_overridden(device_id: &str, position: u8) -> bool {
 	let mut locks = crate::store::profiles::acquire_locks_mut().await;
 	let Some(device) = DEVICES.get(device_id) else {
