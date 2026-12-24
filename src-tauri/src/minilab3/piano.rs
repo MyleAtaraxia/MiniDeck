@@ -213,6 +213,7 @@ pub async fn set_global_key(device_id: &str, position: u8, action: Action) -> Re
 		} else {
 			None
 		},
+		pad_force: None,
 		action,
 	};
 
@@ -547,6 +548,7 @@ mod tests {
 			current_state: 0,
 			settings: serde_json::json!({}),
 			children: None,
+			pad_force: None,
 		}
 	}
 

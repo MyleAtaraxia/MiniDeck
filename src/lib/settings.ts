@@ -12,6 +12,7 @@ export type Settings = {
 	separatewine: boolean;
 	developer: boolean;
 	disableelgato: boolean;
+	pad_velocity_threshold: number;
 };
 
 import { invoke } from "@tauri-apps/api/core";

@@ -3,6 +3,7 @@
 
 	import { t } from "$lib/i18n";
 	import { renderImage, resizeImage } from "$lib/rendererHelper";
+	import { settings } from "$lib/settings";
 
 	import { invoke } from "@tauri-apps/api/core";
 	import { onMount, tick } from "svelte";
@@ -60,6 +61,24 @@
 
 	$: contextParts = instance.context.split(".");
 	$: isMiniLabPad = contextParts[0]?.startsWith("ml3-") && contextParts[2] === "Keypad";
+	$: padPosition = parseInt(contextParts[3] ?? "0", 10);
+	$: defaultPadForce = $settings?.pad_velocity_threshold ?? 1;
+
+	function previewPadForce(value: number) {
+		const clamped = Math.max(1, Math.min(127, Math.round(value)));
+		instance.pad_force = clamped;
+		instance = instance;
+		if (isMiniLabPad && !Number.isNaN(padPosition)) {
+			invoke("set_pad_velocity_override", { position: padPosition, threshold: clamped }).catch(() => {});
+		}
+	}
+
+	async function commitPadForce(value: number | null) {
+		const clamped = value === null ? null : Math.max(1, Math.min(127, Math.round(value)));
+		instance.pad_force = clamped;
+		instance = instance;
+		await invoke("set_pad_force", { context: instance.context, padForce: clamped });
+	}
 
 	async function setPadLedColour(colour: string | null) {
 		instance.states[state].led_colour = colour;
@@ -339,6 +358,29 @@
 							: 'text-neutral-300'}"
 					>
 						Auto (from icon)
+					</button>
+				</div>
+				<div class="flex flex-row items-center space-x-2">
+					<label for="editor-pad-force" class="text-sm">Pad Force</label>
+					<input
+						id="editor-pad-force"
+						type="range"
+						min="1"
+						max="127"
+						value={instance.pad_force ?? defaultPadForce}
+						on:input={(event) => previewPadForce(Number(event.currentTarget.value))}
+						on:change={(event) => commitPadForce(Number(event.currentTarget.value))}
+						class="w-28 accent-blue-500 cursor-pointer"
+					/>
+					<span class="w-7 text-right font-mono text-xs tabular-nums text-neutral-200">{instance.pad_force ?? defaultPadForce}</span>
+					<button
+						type="button"
+						on:click={() => commitPadForce(null)}
+						class="px-2 py-0.5 text-xs bg-neutral-600 hover:bg-neutral-500 transition-colors border border-neutral-500 rounded-lg {instance.pad_force == null
+							? 'ring-1 ring-blue-400 text-white'
+							: 'text-neutral-300'}"
+					>
+						Default ({defaultPadForce})
 					</button>
 				</div>
 			{/if}

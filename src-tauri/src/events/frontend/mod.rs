@@ -133,6 +133,16 @@ pub async fn set_minilab3_paused(paused: bool) -> crate::minilab3::MiniLab3Statu
 }
 
 #[command]
+pub fn set_pad_velocity_threshold(threshold: u8) {
+	crate::minilab3::set_pad_velocity_threshold(threshold);
+}
+
+#[command]
+pub fn set_pad_velocity_override(position: u8, threshold: Option<u8>) {
+	crate::minilab3::driver::set_pad_velocity_override(position, threshold);
+}
+
+#[command]
 pub async fn set_fader_binding(device: String, profile: String, position: u8, binding: Option<crate::shared::FaderBinding>) -> Result<(), Error> {
 	let mut locks = crate::store::profiles::acquire_locks_mut().await;
 	let Some(dev) = DEVICES.get(&device) else {
@@ -155,6 +165,16 @@ pub async fn get_audio_sessions() -> Result<Vec<String>, Error> {
 		.await
 		.map_err(|e| Error::new(e.to_string()))??;
 	Ok(sessions)
+}
+
+#[command]
+pub async fn get_audio_overview() -> crate::minilab3::faders::AudioOverview {
+	crate::minilab3::faders::get_audio_overview().await
+}
+
+#[command]
+pub async fn set_fader_value(device: String, position: u8, percent: u8) {
+	crate::minilab3::faders::set_fader_percent(&device, position, percent).await;
 }
 
 #[command]

@@ -6,6 +6,7 @@ use crate::events::inbound;
 use crate::shared::DEVICES;
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection, MidiOutputPort};
 use serde::Serialize;
@@ -75,6 +76,35 @@ impl Default for DriverState {
 }
 
 static STATE: LazyLock<Mutex<DriverState>> = LazyLock::new(|| Mutex::new(DriverState::default()));
+static PAD_VELOCITY_THRESHOLD: AtomicU8 = AtomicU8::new(1);
+static PAD_VELOCITY_OVERRIDES: [AtomicU8; 16] = [const { AtomicU8::new(0) }; 16];
+
+pub fn set_pad_velocity_threshold(threshold: u8) {
+	PAD_VELOCITY_THRESHOLD.store(threshold.clamp(1, 127), Ordering::Relaxed);
+}
+
+pub fn set_pad_velocity_override(position: u8, threshold: Option<u8>) {
+	if let Some(slot) = PAD_VELOCITY_OVERRIDES.get(position as usize) {
+		slot.store(threshold.map(|v| v.clamp(1, 127)).unwrap_or(0), Ordering::Relaxed);
+	}
+}
+
+pub async fn sync_pad_velocity_overrides() {
+	let mut locks = crate::store::profiles::acquire_locks_mut().await;
+	let Some(device) = DEVICES.get(DEVICE_ID) else {
+		return;
+	};
+	let Ok(selected) = locks.device_stores.get_selected_profile(DEVICE_ID) else {
+		return;
+	};
+	let Ok(store) = locks.profile_stores.get_profile_store(&device, &selected) else {
+		return;
+	};
+	for (i, atomic) in PAD_VELOCITY_OVERRIDES.iter().enumerate() {
+		let val = store.value.keys.get(i).and_then(|slot| slot.as_ref()).and_then(|inst| inst.pad_force).map(|v| v.clamp(1, 127)).unwrap_or(0);
+		atomic.store(val, Ordering::Relaxed);
+	}
+}
 
 fn emit_event<T: Serialize + Clone>(event: &str, payload: T) {
 	if let Some(app) = crate::APP_HANDLE.get() {
@@ -240,7 +270,7 @@ async fn get_bound_encoders() -> [bool; 8] {
 	bound
 }
 
-async fn get_slot_label(controller: &str, position: u8) -> Option<String> {
+pub(super) async fn get_slot_label(controller: &str, position: u8) -> Option<String> {
 	let mut locks = crate::store::profiles::acquire_locks_mut().await;
 	let device = DEVICES.get(DEVICE_ID)?;
 	let selected = locks.device_stores.get_selected_profile(DEVICE_ID).ok()?;
@@ -255,7 +285,8 @@ async fn get_slot_label(controller: &str, position: u8) -> Option<String> {
 		.and_then(|s| s.text_override.as_deref())
 		.filter(|s| !s.trim().is_empty())
 		.or_else(|| state.map(|s| s.text.as_str()).filter(|s| !s.trim().is_empty()))
-		.or_else(|| (!instance.action.name.trim().is_empty()).then_some(instance.action.name.as_str()))?;
+		.or_else(|| (!instance.action.name.trim().is_empty()).then_some(instance.action.name.as_str()))
+		.unwrap_or("Action");
 	Some(label.trim().replace('\n', " "))
 }
 
@@ -456,10 +487,20 @@ fn open_connections() -> Result<ActiveConnection, MiniLab3Status> {
 		});
 	}
 
+	PAD_VELOCITY_THRESHOLD.store(crate::store::get_settings().value.pad_velocity_threshold.clamp(1, 127), Ordering::Relaxed);
+
 	let event_task = tokio::spawn(async move {
 		let mut protocol = ProtocolState::new();
 		while let Some(raw) = rx.recv().await {
-			for ev in protocol.decode_message(&raw) {
+			protocol.pad_velocity_threshold = PAD_VELOCITY_THRESHOLD.load(Ordering::Relaxed);
+			for (i, atomic) in PAD_VELOCITY_OVERRIDES.iter().enumerate() {
+				protocol.pad_velocity_overrides[i] = atomic.load(Ordering::Relaxed);
+			}
+			let decoded = protocol.decode_message(&raw);
+			if decoded.is_empty() && raw.len() >= 3 && (raw[0] & 0xF0) == 0xB0 {
+				log::debug!("MiniLab 3 unhandled CC: status=0x{:02X} cc={} val={}", raw[0], raw[1], raw[2]);
+			}
+			for ev in decoded {
 				handle_midi_event(ev).await;
 			}
 		}
@@ -532,7 +573,7 @@ pub async fn poll_device() {
 							name: DEVICE_NAME.to_owned(),
 							rows: 2,
 							columns: 8,
-							encoders: 8,
+							encoders: 12,
 							touchpoints: 0,
 							infobars: 0,
 							faders: 4,
@@ -548,6 +589,7 @@ pub async fn poll_device() {
 			}
 			super::faders::on_profile_switched().await;
 			super::piano::on_device_connected(DEVICE_ID).await;
+			sync_pad_velocity_overrides().await;
 			let active_profile = crate::store::profiles::DEVICE_STORES
 				.write()
 				.await
@@ -645,12 +687,17 @@ pub async fn update_image(context: &crate::shared::Context, image: Option<&str>)
 		return Ok(());
 	}
 
-	let rgb = if let Some(override_rgb) = resolve_led_override(context).await {
-		override_rgb
-	} else if let Some(uri) = image {
-		extract_dominant_rgb(uri).unwrap_or((0, 0, 0))
-	} else {
-		(0, 0, 0)
+	// Clearing a pad (image == None) is called from will_disappear while PROFILE_STORES/DEVICE_STORES
+	// write locks are held (e.g. remove_instance / move_instance), so never acquire profile locks here.
+	let rgb = match image {
+		None => (0, 0, 0),
+		Some(uri) => {
+			if let Some(override_rgb) = resolve_led_override(context).await {
+				override_rgb
+			} else {
+				extract_dominant_rgb(uri).unwrap_or((0, 0, 0))
+			}
+		}
 	};
 
 	let mut state = STATE.lock().await;
@@ -691,4 +738,33 @@ pub async fn shutdown() {
 		teardown_connection(conn, true);
 	}
 	state.status = MiniLab3Status::Disconnected;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn clear_pad_image_does_not_deadlock_while_profile_write_lock_held() {
+		let ctx = crate::shared::Context {
+			device: DEVICE_ID.to_owned(),
+			profile: "Default".to_owned(),
+			controller: "Keypad".to_owned(),
+			position: 0,
+		};
+
+		{
+			let mut state = STATE.lock().await;
+			state.pad_colors[0] = (120, 40, 200);
+		}
+
+		// Simulate remove_instance / move_instance holding acquire_locks_mut() while calling will_disappear(..., true).
+		let _locks = crate::store::profiles::acquire_locks_mut().await;
+		let result = tokio::time::timeout(std::time::Duration::from_secs(2), update_image(&ctx, None)).await;
+		assert!(result.is_ok(), "update_image(None) deadlocked while profile write lock was held");
+		assert!(result.unwrap().is_ok());
+
+		let state = STATE.lock().await;
+		assert_eq!(state.pad_colors[0], (0, 0, 0));
+	}
 }

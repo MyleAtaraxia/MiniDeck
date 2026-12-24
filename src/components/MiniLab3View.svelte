@@ -3,13 +3,13 @@
 	import type { ActionInstance } from "$lib/ActionInstance";
 	import type { Context } from "$lib/Context";
 	import type { DeviceInfo } from "$lib/DeviceInfo";
-	import type { FaderBinding, FaderMode } from "$lib/FaderBinding";
 	import type { Profile } from "$lib/Profile";
 	import type { CopiedItem } from "$lib/propertyInspector";
 
 	import Key from "./Key.svelte";
 
 	import { inspectedInstance, inspectedParentAction } from "$lib/propertyInspector";
+	import { settings } from "$lib/settings";
 
 	import { invoke } from "@tauri-apps/api/core";
 	import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -35,6 +35,12 @@
 		bank: string;
 	};
 
+	type FaderUpdateEvent = {
+		index: number;
+		percent: number;
+		cue: string | null;
+	};
+
 	type UpdateStateEvent = { context: string; contents: ActionInstance | null };
 	type InstanceRequest = () => Promise<ActionInstance | null>;
 
@@ -43,26 +49,99 @@
 
 	let oled: OledUpdateEvent = { line1: "MiniDeck", line2: profile.id, progress: null };
 	let activeBank: "A" | "B" = "A";
+	let faderLevels: number[] = [0, 0, 0, 0];
+	let activeFaderDrag: number | null = null;
+	let dragTarget: string | null = null;
 
-	// Fader editor state
-	let selectedFader: number | null = null;
-	let faderModeType: FaderMode["type"] = "MasterVolume";
-	let faderProcessName = "";
-	let faderEncoderPosition = 0;
-	let faderSensitivity = 1;
-	let faderSoftTakeover = true;
-	let faderLabel = "";
-	let audioSessions: string[] = [];
-	let audioSessionsUnavailable = false;
-	let faderError: string | null = null;
-	let faderSaving = false;
+	function extractSlotPercent(slot: ActionInstance | null | undefined): number | null {
+		if (!slot) return null;
+		const state = slot.states?.[slot.current_state];
+		const text = state?.text ?? "";
+		const match = text.match(/(\d{1,3})%/);
+		if (!match) return null;
+		const parsed = parseInt(match[1], 10);
+		return Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : null;
+	}
+
+	function syncFadersFromProfile(sliders: (ActionInstance | null)[] | undefined) {
+		if (!sliders) return;
+		let changed = false;
+		for (let i = 0; i < 4; i++) {
+			if (activeFaderDrag === i) continue;
+			const pct = extractSlotPercent(sliders[8 + i]);
+			if (pct !== null && faderLevels[i] !== pct) {
+				faderLevels[i] = pct;
+				changed = true;
+			}
+		}
+		if (changed) faderLevels = faderLevels;
+	}
+
+	$: syncFadersFromProfile(profile?.sliders);
+
+	function updateFaderFromPointer(index: number, track: HTMLElement, clientY: number) {
+		const rect = track.getBoundingClientRect();
+		if (rect.height <= 0) return;
+		const ratio = 1 - (clientY - rect.top) / rect.height;
+		const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+		if (faderLevels[index] !== pct) {
+			faderLevels[index] = pct;
+			faderLevels = faderLevels;
+			invoke("set_fader_value", { device: device.id, position: index, percent: pct }).catch(() => {});
+		}
+	}
+
+	function handleFaderPointerDown(index: number, event: PointerEvent) {
+		event.stopPropagation();
+		const track = event.currentTarget as HTMLElement;
+		track.setPointerCapture(event.pointerId);
+		activeFaderDrag = index;
+		updateFaderFromPointer(index, track, event.clientY);
+	}
+
+	function handleFaderPointerMove(index: number, event: PointerEvent) {
+		if (activeFaderDrag !== index) return;
+		event.stopPropagation();
+		updateFaderFromPointer(index, event.currentTarget as HTMLElement, event.clientY);
+	}
+
+	function handleFaderPointerUp(index: number, event: PointerEvent) {
+		if (activeFaderDrag !== index) return;
+		event.stopPropagation();
+		const track = event.currentTarget as HTMLElement;
+		if (track.hasPointerCapture(event.pointerId)) {
+			track.releasePointerCapture(event.pointerId);
+		}
+		activeFaderDrag = null;
+	}
+
+	let padThresholdDraft = 1;
+	let padThresholdSynced: number | null = null;
+	$: if ($settings?.pad_velocity_threshold != null && $settings.pad_velocity_threshold !== padThresholdSynced) {
+		padThresholdSynced = $settings.pad_velocity_threshold;
+		padThresholdDraft = $settings.pad_velocity_threshold;
+	}
+
+	function handlePadForceInput(event: Event) {
+		const value = Math.max(1, Math.min(127, Math.round(Number((event.currentTarget as HTMLInputElement).value))));
+		padThresholdDraft = value;
+		invoke("set_pad_velocity_threshold", { threshold: value }).catch(() => {});
+	}
+
+	function handlePadForceChange(event: Event) {
+		const value = Math.max(1, Math.min(127, Math.round(Number((event.currentTarget as HTMLInputElement).value))));
+		padThresholdDraft = value;
+		if ($settings && $settings.pad_velocity_threshold !== value) {
+			padThresholdSynced = value;
+			settings.set({ ...$settings, pad_velocity_threshold: value });
+		}
+	}
 
 	// Piano strip state
 	let pianoEditMode: "override" | "global" = "override";
 	let globalPianoKeys: (ActionInstance | null)[] = Array(25).fill(null);
 	let globalPianoUnavailable = false;
 	let selectedPianoKey: number | null = null;
-	let pianoError: string | null = null;
 	let dropNotice: string | null = null;
 	let dropNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -107,11 +186,8 @@
 	let destroyed = false;
 
 	function registerUnlisten(fn: UnlistenFn) {
-		if (destroyed) {
-			fn();
-		} else {
-			unlisteners.push(fn);
-		}
+		if (destroyed) fn();
+		else unlisteners.push(fn);
 	}
 
 	onMount(async () => {
@@ -120,7 +196,9 @@
 			if (!destroyed) status = nextStatus;
 		} catch {}
 
-		if (!destroyed) await loadGlobalPianoKeys();
+		if (!destroyed) {
+			await loadGlobalPianoKeys();
+		}
 
 		const onLedUpdated = () => {
 			profile = profile;
@@ -141,6 +219,30 @@
 		registerUnlisten(
 			await listen<BankChangedEvent>("minilab3_bank_changed", ({ payload }) => {
 				activeBank = payload.bank === "B" ? "B" : "A";
+			}),
+		);
+		registerUnlisten(
+			await listen<FaderUpdateEvent>("minilab3_fader_update", ({ payload }) => {
+				if (payload.index >= 0 && payload.index < 4) {
+					faderLevels[payload.index] = payload.percent;
+					faderLevels = faderLevels;
+				}
+			}),
+		);
+		registerUnlisten(
+			await listen<UpdateStateEvent>("update_state", ({ payload }) => {
+				const parts = payload.context.split(".");
+				if (parts[0] !== device.id || parts[1] !== profile.id || parts[2] !== "Encoder") return;
+				const pos = parseInt(parts[3], 10);
+				if (pos >= 8 && pos < 12) {
+					const idx = pos - 8;
+					if (activeFaderDrag === idx) return;
+					const pct = extractSlotPercent(payload.contents);
+					if (pct !== null && faderLevels[idx] !== pct) {
+						faderLevels[idx] = pct;
+						faderLevels = faderLevels;
+					}
+				}
 			}),
 		);
 	});
@@ -181,7 +283,10 @@
 	}
 
 	function slotArrayFor(controller: string): (ActionInstance | null)[] {
-		if (controller === "Encoder") return profile.sliders;
+		if (controller === "Encoder") {
+			while (profile.sliders.length < 12) profile.sliders.push(null);
+			return profile.sliders;
+		}
 		if (controller === "Infobar") return profile.infobars;
 		if (controller === "PianoKey") {
 			if (!profile.piano_keys) profile.piano_keys = Array(device.piano_keys || 25).fill(null);
@@ -197,48 +302,123 @@
 		dataTransfer.setData("position", position.toString());
 	}
 
-	function handleDragOver(event: DragEvent) {
+	function handleDragOver(event: DragEvent, targetKey?: string) {
 		event.preventDefault();
+		event.stopPropagation();
+		if (targetKey) dragTarget = targetKey;
 		if (!event.dataTransfer) return;
 		if (event.dataTransfer.types.includes("action")) event.dataTransfer.dropEffect = "copy";
 		else if (event.dataTransfer.types.includes("controller")) event.dataTransfer.dropEffect = "move";
 	}
 
-	async function handleDrop({ dataTransfer }: DragEvent, controller: string, position: number) {
+	function handleDragLeave(event: DragEvent, targetKey: string) {
+		const current = event.currentTarget as HTMLElement | null;
+		const related = event.relatedTarget as Node | null;
+		if (current && related && current.contains(related)) return;
+		if (dragTarget === targetKey) dragTarget = null;
+	}
+
+	async function removeSlot(controller: string, position: number) {
+		const array = slotArrayFor(controller);
+		const existing = array[position];
+		if (!existing) return;
+		try {
+			await invoke("remove_instance", { context: existing.context });
+			array[position] = null;
+			profile = profile;
+			if ($inspectedInstance === existing.context) {
+				$inspectedInstance = null;
+			}
+		} catch (error) {
+			showDropNotice(`Failed to remove action: ${error}`);
+		}
+	}
+
+	async function handleWindowKeydown(event: KeyboardEvent) {
+		if (event.defaultPrevented || selectedDevice !== device.id || $inspectedParentAction) return;
+		if (event.key !== "Delete" && event.key !== "Backspace") return;
+		const target = event.target as HTMLElement | null;
+		if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+			return;
+		}
+		if (typeof $inspectedInstance === "string") {
+			const parts = $inspectedInstance.split(".");
+			if (parts.length >= 4 && parts[0] === device.id) {
+				const prof = parts[1];
+				const ctrl = parts[2];
+				const pos = parseInt(parts[3], 10);
+				if (Number.isNaN(pos)) return;
+				if (prof === "__global_piano") {
+					event.preventDefault();
+					pianoEditMode = "global";
+					await clearPianoKey(pos);
+					return;
+				}
+				if (prof === profile.id && (ctrl === "Keypad" || ctrl === "Encoder" || ctrl === "PianoKey")) {
+					event.preventDefault();
+					await removeSlot(ctrl, pos);
+				}
+			}
+		}
+	}
+
+	async function handleDrop(event: DragEvent, controller: string, position: number) {
+		event.preventDefault();
+		event.stopPropagation();
+		dragTarget = null;
+		const { dataTransfer } = event;
 		const context: Context = { device: device.id, profile: profile.id, controller, position };
 		const array = slotArrayFor(controller);
-		if (dataTransfer?.getData("action")) {
-			const action: Action = JSON.parse(dataTransfer.getData("action"));
-			if (array[position]) {
-				showDropNotice("Slot already has an action — right-click to delete it first.");
-				return;
-			}
-			const create: InstanceRequest = () => invoke("create_instance", { context, action });
-			const created = await withLatestState(context, create);
-			if (!created) {
-				showDropNotice(
-					controller === "Encoder"
-						? `"${action.name}" does not support Rotary Encoders (dial actions only).`
-						: `"${action.name}" is not compatible with this control.`,
-				);
-				return;
-			}
-			array[position] = created;
-			profile = profile;
-			$inspectedInstance = created.context;
-		} else if (dataTransfer?.getData("controller")) {
-			const oldController = dataTransfer.getData("controller");
-			const oldArray = slotArrayFor(oldController);
-			const oldPosition = parseInt(dataTransfer.getData("position"), 10);
-			const source: Context = { device: device.id, profile: profile.id, controller: oldController, position: oldPosition };
-			const move: InstanceRequest = () => invoke("move_instance", { source, destination: context, retain: false });
-			const response = await withLatestState(context, move);
-			if (response) {
-				array[position] = response;
-				oldArray[oldPosition] = null;
+		try {
+			if (dataTransfer?.getData("action")) {
+				const action: Action = JSON.parse(dataTransfer.getData("action"));
+				const required = controller === "PianoKey" ? "Keypad" : controller;
+				if (!action.controllers.includes(required)) {
+					showDropNotice(
+						controller === "Encoder"
+							? `"${action.name}" does not support dials or faders.`
+							: `"${action.name}" is not compatible with this control.`,
+					);
+					return;
+				}
+				if (array[position]) {
+					await invoke("remove_instance", { context: array[position]!.context });
+					array[position] = null;
+				}
+				const create: InstanceRequest = () => invoke("create_instance", { context, action });
+				const created = await withLatestState(context, create);
+				if (!created) {
+					showDropNotice(`Could not bind "${action.name}" to this slot.`);
+					return;
+				}
+				array[position] = created;
 				profile = profile;
-				$inspectedInstance = response.context;
+				$inspectedInstance = created.context;
+			} else if (dataTransfer?.getData("controller")) {
+				const oldController = dataTransfer.getData("controller");
+				const oldArray = slotArrayFor(oldController);
+				const oldPosition = parseInt(dataTransfer.getData("position"), 10);
+				if (oldController === controller && oldPosition === position) return;
+				if (oldController !== controller) {
+					showDropNotice("Actions can only be moved between the same control type.");
+					return;
+				}
+				if (array[position]) {
+					showDropNotice("Destination slot is occupied — clear it first or drop an action from the list to replace it.");
+					return;
+				}
+				const source: Context = { device: device.id, profile: profile.id, controller: oldController, position: oldPosition };
+				const move: InstanceRequest = () => invoke("move_instance", { source, destination: context, retain: false });
+				const response = await withLatestState(context, move);
+				if (response) {
+					array[position] = response;
+					oldArray[oldPosition] = null;
+					profile = profile;
+					$inspectedInstance = response.context;
+				}
 			}
+		} catch (error) {
+			showDropNotice(`Drop failed: ${error}`);
 		}
 	}
 
@@ -257,124 +437,6 @@
 		if (response) {
 			array[destination.position] = response;
 			profile = profile;
-		}
-	}
-
-	// Faders
-	function faderSummary(binding: FaderBinding | null | undefined): string {
-		if (!binding) return "Unbound";
-		switch (binding.mode.type) {
-			case "MasterVolume":
-				return "Master Vol";
-			case "AppVolume":
-				return binding.mode.process_name ? `App: ${binding.mode.process_name}` : "App Vol";
-			case "MicVolume":
-				return "Mic Vol";
-			case "DialAdapter":
-				return `Dial E${binding.mode.encoder_position + 1}`;
-		}
-	}
-
-	async function refreshAudioSessions() {
-		try {
-			audioSessions = await invoke<string[]>("get_audio_sessions");
-			audioSessionsUnavailable = false;
-		} catch {
-			audioSessions = [];
-			audioSessionsUnavailable = true;
-		}
-	}
-
-	function openFaderEditor(index: number) {
-		if (selectedFader === index) {
-			selectedFader = null;
-			return;
-		}
-		selectedFader = index;
-		faderError = null;
-		const existing = profile.faders?.[index] ?? null;
-		if (existing) {
-			faderModeType = existing.mode.type;
-			faderProcessName = existing.mode.type === "AppVolume" ? existing.mode.process_name : "";
-			faderEncoderPosition = existing.mode.type === "DialAdapter" ? existing.mode.encoder_position : 0;
-			faderSensitivity = existing.mode.type === "DialAdapter" ? existing.mode.sensitivity : 1;
-			faderSoftTakeover = existing.soft_takeover;
-			faderLabel = existing.label;
-		} else {
-			faderModeType = "MasterVolume";
-			faderProcessName = "";
-			faderEncoderPosition = 0;
-			faderSensitivity = 1;
-			faderSoftTakeover = true;
-			faderLabel = `Fader ${index + 1}`;
-		}
-		if (faderModeType === "AppVolume") {
-			refreshAudioSessions();
-		}
-	}
-
-	async function saveFaderBinding() {
-		if (selectedFader === null) return;
-		let mode: FaderMode;
-		if (faderModeType === "AppVolume") {
-			mode = { type: "AppVolume", process_name: faderProcessName.trim() };
-		} else if (faderModeType === "DialAdapter") {
-			mode = {
-				type: "DialAdapter",
-				encoder_position: Math.max(0, Math.min(7, Number(faderEncoderPosition) || 0)),
-				sensitivity: Math.max(1, Math.min(255, Math.round(Number(faderSensitivity) || 1))),
-			};
-		} else if (faderModeType === "MicVolume") {
-			mode = { type: "MicVolume" };
-		} else {
-			mode = { type: "MasterVolume" };
-		}
-
-		const binding: FaderBinding = {
-			mode,
-			soft_takeover: faderSoftTakeover,
-			label: faderLabel.trim() || `Fader ${selectedFader + 1}`,
-		};
-
-		faderSaving = true;
-		faderError = null;
-		try {
-			await invoke("set_fader_binding", {
-				device: device.id,
-				profile: profile.id,
-				position: selectedFader,
-				binding,
-			});
-			if (!profile.faders) profile.faders = Array(device.faders || 4).fill(null);
-			profile.faders[selectedFader] = binding;
-			profile = profile;
-			selectedFader = null;
-		} catch (error) {
-			faderError = String(error);
-		} finally {
-			faderSaving = false;
-		}
-	}
-
-	async function clearFaderBinding() {
-		if (selectedFader === null) return;
-		faderSaving = true;
-		faderError = null;
-		try {
-			await invoke("set_fader_binding", {
-				device: device.id,
-				profile: profile.id,
-				position: selectedFader,
-				binding: null,
-			});
-			if (!profile.faders) profile.faders = Array(device.faders || 4).fill(null);
-			profile.faders[selectedFader] = null;
-			profile = profile;
-			selectedFader = null;
-		} catch (error) {
-			faderError = String(error);
-		} finally {
-			faderSaving = false;
 		}
 	}
 
@@ -404,17 +466,12 @@
 
 	function selectPianoKey(index: number) {
 		selectedPianoKey = index;
-		pianoError = null;
 		const override = profile.piano_keys?.[index] ?? null;
 		const globalSlot = globalPianoKeys[index] ?? null;
 		if (pianoEditMode === "override") {
-			if (override) {
-				$inspectedInstance = override.context;
-			} else if (globalSlot) {
-				$inspectedInstance = globalSlot.context;
-			} else {
-				$inspectedInstance = { device: device.id, profile: profile.id, controller: "PianoKey", position: index };
-			}
+			if (override) $inspectedInstance = override.context;
+			else if (globalSlot) $inspectedInstance = globalSlot.context;
+			else $inspectedInstance = { device: device.id, profile: profile.id, controller: "PianoKey", position: index };
 		} else {
 			$inspectedInstance = globalSlot ? globalSlot.context : null;
 		}
@@ -422,7 +479,8 @@
 
 	async function handlePianoDrop(event: DragEvent, index: number) {
 		event.preventDefault();
-		pianoError = null;
+		event.stopPropagation();
+		dragTarget = null;
 		if (pianoEditMode === "override") {
 			await handleDrop(event, "PianoKey", index);
 			selectedPianoKey = index;
@@ -448,12 +506,11 @@
 			window.dispatchEvent(new CustomEvent("minilab3-global-piano-updated"));
 			$inspectedInstance = created.context;
 		} catch (error) {
-			pianoError = String(error);
+			showDropNotice(`Failed to bind piano key: ${error}`);
 		}
 	}
 
 	async function clearPianoKey(index: number) {
-		pianoError = null;
 		try {
 			if (pianoEditMode === "override") {
 				const override = profile.piano_keys?.[index];
@@ -471,7 +528,7 @@
 				$inspectedInstance = null;
 			}
 		} catch (error) {
-			pianoError = String(error);
+			showDropNotice(`Failed to clear piano key: ${error}`);
 		}
 	}
 
@@ -487,472 +544,403 @@
 	$: selectedPianoEffective = selectedPianoKey !== null ? effectivePianoSlot(profile.piano_keys, globalPianoKeys, selectedPianoKey) : null;
 </script>
 
+<svelte:window on:dragend={() => (dragTarget = null)} on:keydown={handleWindowKeydown} />
+
 <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
 <div
-	class="flex flex-col grow px-4 py-2.5 overflow-auto gap-2.5 select-none"
+	class="flex flex-col grow items-center px-6 py-3 overflow-auto gap-5 select-none"
 	class:hidden={$inspectedParentAction || selectedDevice != device.id}
 	on:click={() => inspectedInstance.set(null)}
 >
 	{#if dropNotice}
-		<div class="px-3 py-1.5 text-xs text-amber-200 bg-amber-900/50 border border-amber-500/40 rounded-lg max-w-5xl w-full mx-auto">
+		<div class="px-3 py-1.5 text-xs text-amber-200 bg-amber-900/50 border border-amber-500/40 rounded-lg max-w-4xl w-full">
 			{dropNotice}
 		</div>
 	{/if}
-	<!-- Top Status Bar -->
-	<div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-neutral-900 border border-neutral-700 rounded-xl">
+
+	<!-- Compact Utility Bar -->
+	<div class="flex flex-wrap items-center justify-between gap-3 max-w-4xl w-full">
 		<div class="flex items-center gap-2.5">
-			<span class="text-sm font-semibold text-neutral-200">{device.name}</span>
 			{#if status.state === "Connected"}
-				<span class="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-					<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+				<span class="inline-flex items-center gap-1.5 text-xs text-emerald-300">
+					<span class="w-2 h-2 rounded-full bg-emerald-400"></span>
 					Connected
 				</span>
 			{:else if status.state === "Paused"}
-				<span class="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
-					<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+				<span class="inline-flex items-center gap-1.5 text-xs text-amber-300">
+					<span class="w-2 h-2 rounded-full bg-amber-400"></span>
 					Paused
 				</span>
 			{:else if status.state === "Busy"}
-				<span class="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium rounded-full bg-orange-500/15 text-orange-300 border border-orange-500/30">
-					<span class="w-1.5 h-1.5 rounded-full bg-orange-400"></span>
-					Busy: {status.reason}
+				<span class="inline-flex items-center gap-1.5 text-xs text-orange-300" title={status.reason}>
+					<span class="w-2 h-2 rounded-full bg-orange-400"></span>
+					Busy
 				</span>
 			{:else}
-				<span class="inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium rounded-full bg-neutral-700 text-neutral-300 border border-neutral-600">
-					<span class="w-1.5 h-1.5 rounded-full bg-neutral-400"></span>
+				<span class="inline-flex items-center gap-1.5 text-xs text-neutral-400">
+					<span class="w-2 h-2 rounded-full bg-neutral-500"></span>
 					Disconnected
 				</span>
 			{/if}
-		</div>
 
-		<button
-			class="px-3 py-1 text-xs font-medium rounded-lg border transition-colors cursor-pointer disabled:opacity-50 {status.state === 'Paused'
-				? 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border-emerald-500/40'
-				: 'bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border-neutral-600'}"
-			disabled={pausePending}
-			on:click|stopPropagation={togglePause}
-		>
-			{status.state === "Paused" ? "Resume MIDI" : "Pause / Release MIDI"}
-		</button>
-	</div>
-
-	<!-- Chassis -->
-	<div class="flex flex-col gap-3 p-3 bg-neutral-900/90 border border-neutral-700 rounded-2xl shadow-lg max-w-5xl w-full mx-auto">
-		<!-- Top Section: OLED + Encoders + Faders -->
-		<div class="grid grid-cols-1 lg:grid-cols-[200px_1fr_240px] gap-4 items-stretch">
-			<!-- Top-Left: OLED Preview & Main Knob Area -->
-			<div class="flex flex-col justify-between p-3 bg-neutral-800/80 border border-neutral-700 rounded-xl gap-3">
-				<div class="flex items-center justify-between text-[11px] text-neutral-400 uppercase tracking-wider">
-					<span>OLED</span>
-					<span class="px-1.5 py-0.5 rounded bg-neutral-700 text-neutral-200 font-semibold">Bank {activeBank}</span>
-				</div>
-
-				<div class="flex flex-col justify-center px-3 py-2.5 h-24 bg-black border-2 border-neutral-700 rounded-lg font-mono text-sky-100 shadow-inner">
-					<div class="text-xs font-semibold truncate">{oled.line1 || "MiniDeck"}</div>
-					<div class="text-[11px] text-sky-300/90 truncate mt-0.5">{oled.line2 || profile.id}</div>
-					{#if oledProgressPct !== null}
-						<div class="mt-2 h-2 w-full bg-neutral-800 rounded-xs overflow-hidden border border-sky-400/30">
-							<div class="h-full bg-sky-300 transition-all duration-75" style={`width: ${oledProgressPct}%;`}></div>
-						</div>
-					{/if}
-				</div>
-
-				<div class="flex items-center justify-between text-[11px] text-neutral-400">
-					<span class="truncate" title={profile.id}>Profile: <strong class="text-neutral-200">{profile.id}</strong></span>
-				</div>
-			</div>
-
-			<!-- Top-Middle: 2x4 Rotary Encoders -->
-			<div class="flex flex-col p-3 bg-neutral-800/80 border border-neutral-700 rounded-xl gap-2">
-				<div class="flex items-center justify-between text-[11px] text-neutral-400">
-					<span class="uppercase tracking-wider font-medium">Encoders (E1–E8)</span>
-					<span class="text-neutral-500">Shift + Pad 1–8 clicks E1–E8</span>
-				</div>
-
-				<div class="grid grid-cols-4 gap-2 place-items-center my-auto">
-					{#each { length: 8 } as _, i}
-						<div class="flex flex-col items-center">
-							<div class="w-[76px] h-[76px] flex items-center justify-center">
-								<Key
-									context={{ device: device.id, profile: profile.id, controller: "Encoder", position: i }}
-									bind:inslot={profile.sliders[i]}
-									on:dragover={handleDragOver}
-									on:drop={(event) => handleDrop(event, "Encoder", i)}
-									on:dragstart={(event) => handleDragStart(event, "Encoder", i)}
-									{handlePaste}
-									scale={0.62}
-									label={`Encoder E${i + 1}`}
-								/>
-							</div>
-							<span class="text-[10px] font-mono text-neutral-400 -mt-1">E{i + 1}</span>
-						</div>
-					{/each}
-				</div>
-			</div>
-
-			<!-- Top-Right: 4 Vertical Faders -->
-			<div class="flex flex-col p-3 bg-neutral-800/80 border border-neutral-700 rounded-xl gap-2">
-				<div class="flex items-center justify-between text-[11px] text-neutral-400">
-					<span class="uppercase tracking-wider font-medium">Faders (F1–F4)</span>
-					<span class="text-neutral-500">Click to bind</span>
-				</div>
-
-				<div class="grid grid-cols-4 gap-2 grow items-stretch">
-					{#each { length: 4 } as _, i}
-						{@const binding = profile.faders?.[i] ?? null}
-						<button
-							type="button"
-							class="flex flex-col items-center justify-between p-1.5 rounded-lg border transition-colors cursor-pointer {selectedFader === i
-								? 'bg-neutral-700 border-blue-500'
-								: 'bg-neutral-900/70 hover:bg-neutral-700/60 border-neutral-700'}"
-							on:click|stopPropagation={() => openFaderEditor(i)}
-							title={binding ? `${binding.label} (${faderSummary(binding)})` : `Configure F${i + 1}`}
-						>
-							<span class="text-[10px] font-mono font-semibold text-neutral-300">F{i + 1}</span>
-
-							<!-- Fader track visual -->
-							<div class="relative w-2 h-20 my-1.5 bg-neutral-950 rounded-full border border-neutral-700">
-								<div
-									class="absolute left-1/2 -translate-x-1/2 w-5 h-3 rounded-xs border {binding
-										? 'top-1/3 bg-blue-500/80 border-blue-300'
-										: 'bottom-2 bg-neutral-600 border-neutral-500'}"
-								></div>
-							</div>
-
-							<div class="w-full text-center">
-								<div class="text-[10px] font-medium text-neutral-200 truncate">{binding?.label || "—"}</div>
-								<div class="text-[9px] text-neutral-400 truncate">{faderSummary(binding)}</div>
-							</div>
-						</button>
-					{/each}
-				</div>
+			<div class="inline-flex rounded-lg bg-neutral-900 p-0.5 border border-neutral-700 text-xs">
+				<button
+					type="button"
+					class="px-2.5 py-0.5 rounded-md font-medium transition-colors cursor-pointer {activeBank === 'A'
+						? 'bg-neutral-700 text-white'
+						: 'text-neutral-400 hover:text-neutral-200'}"
+					on:click|stopPropagation={() => (activeBank = "A")}
+				>
+					Bank A
+				</button>
+				<button
+					type="button"
+					class="px-2.5 py-0.5 rounded-md font-medium transition-colors cursor-pointer {activeBank === 'B'
+						? 'bg-neutral-700 text-white'
+						: 'text-neutral-400 hover:text-neutral-200'}"
+					on:click|stopPropagation={() => (activeBank = "B")}
+				>
+					Bank B
+				</button>
 			</div>
 		</div>
 
-		<!-- Inline Fader Binding Editor -->
-		{#if selectedFader !== null}
+		<div class="flex items-center gap-2 px-2.5 py-1 bg-neutral-950 border border-neutral-800 rounded-md font-mono text-[11px] text-sky-100">
+			<span class="font-semibold truncate max-w-[100px]">{oled.line1 || "MiniDeck"}</span>
+			<span class="text-neutral-600">·</span>
+			<span class="text-sky-300/90 truncate max-w-[120px]">{oled.line2 || profile.id}</span>
+			{#if oledProgressPct !== null}
+				<div class="w-12 h-1.5 bg-neutral-800 rounded-xs overflow-hidden shrink-0">
+					<div class="h-full bg-sky-300" style={`width: ${oledProgressPct}%;`}></div>
+				</div>
+			{/if}
+		</div>
+
+		<div class="flex items-center gap-3">
 			<!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
 			<div
-				class="p-3 bg-neutral-800 border border-blue-500/50 rounded-xl flex flex-col gap-3"
+				class="flex items-center gap-2 text-xs text-neutral-300"
+				title="Minimum pad hit force (1 = lightest tap, 127 = hardest press)"
 				on:click|stopPropagation
+				on:pointerdown|stopPropagation
 			>
-				<div class="flex items-center justify-between">
-					<h3 class="text-sm font-semibold text-neutral-200">Configure Fader F{selectedFader + 1}</h3>
-					<button
-						type="button"
-						class="text-xs text-neutral-400 hover:text-neutral-200 cursor-pointer"
-						on:click={() => (selectedFader = null)}
-					>
-						Close
-					</button>
-				</div>
+				<span class="text-neutral-400">Pad Force</span>
+				<input
+					type="range"
+					min="1"
+					max="127"
+					value={padThresholdDraft}
+					on:input={handlePadForceInput}
+					on:change={handlePadForceChange}
+					class="w-24 accent-blue-500 cursor-pointer"
+				/>
+				<span class="w-6 text-right font-mono text-[11px] tabular-nums text-neutral-300">{padThresholdDraft}</span>
+			</div>
 
-				<div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-					<label class="flex flex-col gap-1 text-neutral-300">
-						<span>Label</span>
-						<input
-							type="text"
-							bind:value={faderLabel}
-							placeholder={`Fader ${selectedFader + 1}`}
-							class="px-2 py-1.5 bg-neutral-700 border border-neutral-600 rounded-lg text-neutral-200"
+			<button
+				type="button"
+				class="px-2.5 py-1 text-xs rounded-lg border transition-colors cursor-pointer disabled:opacity-50 {status.state === 'Paused'
+					? 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-200 border-emerald-500/40'
+					: 'bg-neutral-800 hover:bg-neutral-700 text-neutral-300 border-neutral-700'}"
+				disabled={pausePending}
+				on:click|stopPropagation={togglePause}
+			>
+				{status.state === "Paused" ? "Resume MIDI" : "Pause MIDI"}
+			</button>
+		</div>
+	</div>
+
+	<!-- Row 1: 8 RGB Pads -->
+	<div class="flex flex-col items-center gap-1.5">
+		<div class="flex flex-row items-center gap-1">
+			{#each { length: 8 } as _, i (bankOffset + i)}
+				{@const pos = bankOffset + i}
+				{@const led = padLedColour(profile.keys, pos)}
+				{@const padKey = `Keypad:${pos}`}
+				<div class="flex flex-col items-center gap-0.5">
+					<!-- svelte-ignore a11y-no-static-element-interactions -->
+					<div
+						class="group relative w-[104px] h-[104px] flex items-center justify-center rounded-2xl transition-all {dragTarget === padKey
+							? 'ring-2 ring-blue-400 bg-blue-500/20'
+							: ''}"
+						style={led ? `box-shadow: 0 0 0 2px ${led}, 0 0 10px ${led}55;` : ""}
+						on:dragover={(event) => handleDragOver(event, padKey)}
+						on:dragleave={(event) => handleDragLeave(event, padKey)}
+						on:drop={(event) => handleDrop(event, "Keypad", pos)}
+					>
+						<Key
+							context={{ device: device.id, profile: profile.id, controller: "Keypad", position: pos }}
+							bind:inslot={profile.keys[pos]}
+							on:dragstart={(event) => handleDragStart(event, "Keypad", pos)}
+							{handlePaste}
+							scale={0.82}
+							label={`Pad ${activeBank}${i + 1}`}
 						/>
-					</label>
-
-					<label class="flex flex-col gap-1 text-neutral-300">
-						<span>Mode</span>
-						<select
-							bind:value={faderModeType}
-							on:change={() => {
-								if (faderModeType === "AppVolume") refreshAudioSessions();
-							}}
-							class="px-2 py-1.5 bg-neutral-700 border border-neutral-600 rounded-lg text-neutral-200"
-						>
-							<option value="MasterVolume">Master Volume</option>
-							<option value="AppVolume">App Volume</option>
-							<option value="MicVolume">Mic Volume</option>
-							<option value="DialAdapter">Dial Adapter</option>
-						</select>
-					</label>
-
-					<label class="flex items-center gap-2 text-neutral-300 md:mt-5">
-						<input type="checkbox" bind:checked={faderSoftTakeover} class="scale-110" />
-						<span>Soft takeover (catch-up before changing)</span>
-					</label>
-				</div>
-
-				{#if faderModeType === "AppVolume"}
-					<div class="flex flex-wrap items-end gap-2 text-xs">
-						<label class="flex flex-col gap-1 text-neutral-300 grow min-w-44">
-							<span>Process Name (e.g. spotify.exe)</span>
-							<input
-								type="text"
-								bind:value={faderProcessName}
-								placeholder="spotify.exe"
-								class="px-2 py-1.5 bg-neutral-700 border border-neutral-600 rounded-lg text-neutral-200"
-							/>
-						</label>
-
-						{#if audioSessions.length > 0}
-							<label class="flex flex-col gap-1 text-neutral-300 min-w-44">
-								<span>Active Audio Sessions</span>
-								<select
-									class="px-2 py-1.5 bg-neutral-700 border border-neutral-600 rounded-lg text-neutral-200"
-									value=""
-									on:change={(e) => {
-										const picked = e.currentTarget.value;
-										if (picked) faderProcessName = picked;
-									}}
-								>
-									<option value="" disabled>Pick running app…</option>
-									{#each audioSessions as session}
-										<option value={session}>{session}</option>
-									{/each}
-								</select>
-							</label>
-						{/if}
-
-						<button
-							type="button"
-							class="px-2.5 py-1.5 bg-neutral-700 hover:bg-neutral-600 border border-neutral-600 rounded-lg text-neutral-200 cursor-pointer"
-							on:click={refreshAudioSessions}
-						>
-							Refresh Sessions
-						</button>
-
-						{#if audioSessionsUnavailable}
-							<span class="text-[11px] text-neutral-400">Session discovery unavailable; enter process name manually.</span>
-						{/if}
-					</div>
-				{:else if faderModeType === "DialAdapter"}
-					<div class="grid grid-cols-2 gap-3 text-xs max-w-md">
-						<label class="flex flex-col gap-1 text-neutral-300">
-							<span>Target Encoder</span>
-							<select
-								bind:value={faderEncoderPosition}
-								class="px-2 py-1.5 bg-neutral-700 border border-neutral-600 rounded-lg text-neutral-200"
+						{#if profile.keys[pos]}
+							<button
+								type="button"
+								title="Remove action"
+								class="absolute top-0 right-0 w-5 h-5 rounded-full bg-neutral-900/90 hover:bg-red-600 text-neutral-300 hover:text-white border border-neutral-600 text-xs leading-none flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer z-20"
+								on:click|stopPropagation={() => removeSlot("Keypad", pos)}
 							>
-								{#each { length: 8 } as _, idx}
-									<option value={idx}>E{idx + 1}</option>
-								{/each}
-							</select>
-						</label>
-						<label class="flex flex-col gap-1 text-neutral-300">
-							<span>Sensitivity</span>
-							<input
-								type="number"
-								min="1"
-								max="255"
-								step="1"
-								bind:value={faderSensitivity}
-								class="px-2 py-1.5 bg-neutral-700 border border-neutral-600 rounded-lg text-neutral-200"
-							/>
-						</label>
+								×
+							</button>
+						{/if}
 					</div>
-				{/if}
-
-				{#if faderError}
-					<div class="text-xs text-red-400">{faderError}</div>
-				{/if}
-
-				<div class="flex items-center justify-end gap-2">
-					<button
-						type="button"
-						disabled={faderSaving}
-						class="px-3 py-1 text-xs bg-neutral-700 hover:bg-neutral-600 text-neutral-200 border border-neutral-600 rounded-lg cursor-pointer disabled:opacity-50"
-						on:click={clearFaderBinding}
-					>
-						Clear
-					</button>
-					<button
-						type="button"
-						disabled={faderSaving}
-						class="px-3 py-1 text-xs bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-lg cursor-pointer disabled:opacity-50"
-						on:click={saveFaderBinding}
-					>
-						Save Binding
-					</button>
+					<span class="text-[10px] font-mono text-neutral-500">P{i + 1}</span>
 				</div>
-			</div>
-		{/if}
+			{/each}
+		</div>
+	</div>
 
-		<!-- Middle Section: 8 RGB Pads with Bank A / Bank B Tabs -->
-		<div class="flex flex-col p-3 bg-neutral-800/80 border border-neutral-700 rounded-xl gap-3">
-			<div class="flex items-center justify-between">
-				<span class="text-[11px] uppercase tracking-wider font-medium text-neutral-400">RGB Pads</span>
-				<div class="inline-flex rounded-lg bg-neutral-900 p-0.5 border border-neutral-700 text-xs">
-					<button
-						type="button"
-						class="px-3 py-1 rounded-md font-medium transition-colors cursor-pointer {activeBank === 'A'
-							? 'bg-neutral-700 text-white'
-							: 'text-neutral-400 hover:text-neutral-200'}"
-						on:click|stopPropagation={() => (activeBank = "A")}
+	<!-- Row 2: 8 Dials / Encoders (E1–E8) -->
+	<div class="flex flex-col items-center gap-1.5">
+		<div class="flex flex-row items-center gap-1">
+			{#each { length: 8 } as _, i}
+				{@const encKey = `Encoder:${i}`}
+				<div class="flex flex-col items-center gap-0.5">
+					<!-- svelte-ignore a11y-no-static-element-interactions -->
+					<div
+						class="group relative w-[104px] h-[104px] flex items-center justify-center rounded-full transition-all {dragTarget === encKey
+							? 'ring-2 ring-blue-400 bg-blue-500/20'
+							: ''}"
+						on:dragover={(event) => handleDragOver(event, encKey)}
+						on:dragleave={(event) => handleDragLeave(event, encKey)}
+						on:drop={(event) => handleDrop(event, "Encoder", i)}
 					>
-						Bank A (1–8)
-					</button>
-					<button
-						type="button"
-						class="px-3 py-1 rounded-md font-medium transition-colors cursor-pointer {activeBank === 'B'
-							? 'bg-neutral-700 text-white'
-							: 'text-neutral-400 hover:text-neutral-200'}"
-						on:click|stopPropagation={() => (activeBank = "B")}
-					>
-						Bank B (9–16)
-					</button>
+						<Key
+							context={{ device: device.id, profile: profile.id, controller: "Encoder", position: i }}
+							bind:inslot={profile.sliders[i]}
+							on:dragstart={(event) => handleDragStart(event, "Encoder", i)}
+							{handlePaste}
+							scale={0.82}
+							label={`Encoder E${i + 1}`}
+						/>
+						{#if profile.sliders[i]}
+							<button
+								type="button"
+								title="Remove action"
+								class="absolute top-0 right-0 w-5 h-5 rounded-full bg-neutral-900/90 hover:bg-red-600 text-neutral-300 hover:text-white border border-neutral-600 text-xs leading-none flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer z-20"
+								on:click|stopPropagation={() => removeSlot("Encoder", i)}
+							>
+								×
+							</button>
+						{/if}
+					</div>
+					<span class="text-[10px] font-mono text-neutral-500">E{i + 1}</span>
 				</div>
-			</div>
+			{/each}
+		</div>
+	</div>
 
-			<div class="grid grid-cols-4 sm:grid-cols-8 gap-2 place-items-center">
-				{#each { length: 8 } as _, i (bankOffset + i)}
-					{@const pos = bankOffset + i}
-					{@const led = padLedColour(profile.keys, pos)}
-					<div class="flex flex-col items-center gap-1">
-						<div
-							class="w-[84px] h-[84px] flex items-center justify-center rounded-2xl transition-shadow"
-							style={led ? `box-shadow: 0 0 0 2px ${led}, 0 0 10px ${led}55;` : ""}
-						>
-							<Key
-								context={{ device: device.id, profile: profile.id, controller: "Keypad", position: pos }}
-								bind:inslot={profile.keys[pos]}
-								on:dragover={handleDragOver}
-								on:drop={(event) => handleDrop(event, "Keypad", pos)}
-								on:dragstart={(event) => handleDragStart(event, "Keypad", pos)}
-								{handlePaste}
-								scale={0.68}
-								label={`Pad ${activeBank}${i + 1}`}
-							/>
+	<!-- Row 3: 4 Vertical Faders (F1–F4, native Stream Deck+ Encoder slots 8–11) -->
+	<div class="flex flex-col items-center gap-1.5">
+		<div class="flex flex-row items-end gap-8">
+			{#each { length: 4 } as _, i}
+				{@const pos = 8 + i}
+				{@const faderKey = `Encoder:${pos}`}
+				{@const pct = faderLevels[i]}
+				<!-- svelte-ignore a11y-no-static-element-interactions -->
+				<div
+					class="flex flex-col items-center gap-2 px-3 py-2.5 rounded-xl border transition-colors {dragTarget === faderKey
+						? 'border-blue-400 bg-blue-500/15'
+						: 'border-neutral-800 bg-neutral-900/50'}"
+					on:dragover={(event) => handleDragOver(event, faderKey)}
+					on:dragleave={(event) => handleDragLeave(event, faderKey)}
+					on:drop={(event) => handleDrop(event, "Encoder", pos)}
+				>
+					<!-- Bound Action Slot (accepts OBS, WaveLink, or any Encoder plugin) -->
+					<div class="group relative w-[74px] h-[74px] flex items-center justify-center">
+						<Key
+							context={{ device: device.id, profile: profile.id, controller: "Encoder", position: pos }}
+							bind:inslot={profile.sliders[pos]}
+							on:dragstart={(event) => handleDragStart(event, "Encoder", pos)}
+							{handlePaste}
+							isFader
+							scale={0.6}
+							label={`Fader F${i + 1}`}
+						/>
+						{#if profile.sliders[pos]}
+							<button
+								type="button"
+								title="Remove action"
+								class="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-neutral-900/90 hover:bg-red-600 text-neutral-300 hover:text-white border border-neutral-600 text-xs leading-none flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer z-20"
+								on:click|stopPropagation={() => removeSlot("Encoder", pos)}
+							>
+								×
+							</button>
+						{/if}
+					</div>
+
+					<!-- Physical Vertical Fader Track -->
+					<div
+						role="slider"
+						tabindex="0"
+						aria-label={`Fader F${i + 1}`}
+						aria-valuemin="0"
+						aria-valuemax="100"
+						aria-valuenow={pct}
+						class="relative w-10 h-28 flex items-center justify-center cursor-ns-resize touch-none"
+						on:click|stopPropagation
+						on:pointerdown={(event) => handleFaderPointerDown(i, event)}
+						on:pointermove={(event) => handleFaderPointerMove(i, event)}
+						on:pointerup={(event) => handleFaderPointerUp(i, event)}
+						on:pointercancel={(event) => handleFaderPointerUp(i, event)}
+					>
+						<!-- Scale ticks -->
+						<div class="absolute inset-y-2 left-0.5 flex flex-col justify-between pointer-events-none">
+							<span class="w-1.5 h-px bg-neutral-600"></span>
+							<span class="w-1 h-px bg-neutral-700"></span>
+							<span class="w-1.5 h-px bg-neutral-600"></span>
+							<span class="w-1 h-px bg-neutral-700"></span>
+							<span class="w-1.5 h-px bg-neutral-600"></span>
 						</div>
-						<span class="text-[10px] font-mono text-neutral-400">P{i + 1}</span>
+						<div class="absolute inset-y-2 right-0.5 flex flex-col justify-between pointer-events-none">
+							<span class="w-1.5 h-px bg-neutral-600"></span>
+							<span class="w-1 h-px bg-neutral-700"></span>
+							<span class="w-1.5 h-px bg-neutral-600"></span>
+							<span class="w-1 h-px bg-neutral-700"></span>
+							<span class="w-1.5 h-px bg-neutral-600"></span>
+						</div>
+
+						<!-- Recessed fader groove + live level fill -->
+						<div class="relative w-2 h-full bg-neutral-950 rounded-full border border-neutral-700 overflow-hidden pointer-events-none">
+							<div
+								class="absolute bottom-0 inset-x-0 bg-sky-500/80 transition-[height] duration-75"
+								style={`height: ${pct}%;`}
+							></div>
+						</div>
+
+						<!-- Tactile fader cap -->
+						<div
+							class="absolute left-1/2 -translate-x-1/2 translate-y-1/2 w-8 h-4 rounded-sm bg-neutral-200 border border-neutral-400 shadow-md flex items-center justify-center pointer-events-none"
+							style={`bottom: ${pct}%;`}
+						>
+							<div class="w-5 h-0.5 rounded-full bg-neutral-700"></div>
+						</div>
 					</div>
-				{/each}
+
+					<div class="flex items-center gap-1.5 text-[10px] font-mono">
+						<span class="text-neutral-300 font-semibold">F{i + 1}</span>
+						<span class="text-neutral-500 tabular-nums">{pct}%</span>
+					</div>
+				</div>
+			{/each}
+		</div>
+	</div>
+
+	<!-- Row 4: 25-Key Mini Keyboard (C3–C5) -->
+	<div class="flex flex-col gap-2 max-w-4xl w-full pt-1">
+		<div class="flex items-center justify-between text-xs">
+			<div class="flex items-center gap-2 text-neutral-400">
+				{#if selectedPianoDef && selectedPianoEffective}
+					<span class="font-mono font-semibold text-neutral-200">{selectedPianoDef.name}</span>
+					{#if selectedPianoEffective.instance}
+						<span class="text-neutral-300">{selectedPianoEffective.instance.action.name}</span>
+						{#if (pianoEditMode === "override" && profile.piano_keys?.[selectedPianoDef.index]) || (pianoEditMode === "global" && globalPianoKeys[selectedPianoDef.index])}
+							<button
+								type="button"
+								class="px-2 py-0.5 text-[11px] bg-neutral-800 hover:bg-red-600/80 text-neutral-200 rounded border border-neutral-700 cursor-pointer"
+								on:click|stopPropagation={() => clearPianoKey(selectedPianoDef.index)}
+							>
+								Clear
+							</button>
+						{/if}
+					{:else}
+						<span>Unbound</span>
+					{/if}
+				{:else}
+					<span class="text-[11px] text-neutral-500">Keys C3–C5</span>
+				{/if}
+			</div>
+
+			<div class="inline-flex rounded-lg bg-neutral-900 p-0.5 border border-neutral-700 text-[11px]">
+				<button
+					type="button"
+					class="px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer {pianoEditMode === 'override'
+						? 'bg-blue-600/80 text-white'
+						: 'text-neutral-400 hover:text-neutral-200'}"
+					on:click|stopPropagation={() => (pianoEditMode = "override")}
+				>
+					Profile
+				</button>
+				<button
+					type="button"
+					class="px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer {pianoEditMode === 'global'
+						? 'bg-emerald-600/80 text-white'
+						: 'text-neutral-400 hover:text-neutral-200'}"
+					on:click|stopPropagation={() => {
+						pianoEditMode = "global";
+						if (globalPianoUnavailable) loadGlobalPianoKeys();
+					}}
+				>
+					Global
+				</button>
 			</div>
 		</div>
 
-		<!-- Bottom Section: 25-Key Non-Pageable Mini-Keyboard Strip (C3–C5) -->
-		<div class="flex flex-col p-3 bg-neutral-800/80 border border-neutral-700 rounded-xl gap-2.5">
-			<div class="flex flex-wrap items-center justify-between gap-2">
-				<div class="flex items-center gap-3">
-					<span class="text-[11px] uppercase tracking-wider font-medium text-neutral-400">25-Key Mini Keyboard (C3–C5)</span>
-					<div class="flex items-center gap-2 text-[10px] text-neutral-400">
-						<span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Global</span>
-						<span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-blue-400"></span>Profile Override</span>
-					</div>
-				</div>
-
-				<div class="inline-flex rounded-lg bg-neutral-900 p-0.5 border border-neutral-700 text-xs">
-					<button
-						type="button"
-						class="px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer {pianoEditMode === 'override'
-							? 'bg-blue-600/80 text-white'
-							: 'text-neutral-400 hover:text-neutral-200'}"
-						on:click|stopPropagation={() => (pianoEditMode = "override")}
-					>
-						Profile Override
-					</button>
-					<button
-						type="button"
-						class="px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer {pianoEditMode === 'global'
-							? 'bg-emerald-600/80 text-white'
-							: 'text-neutral-400 hover:text-neutral-200'}"
-						on:click|stopPropagation={() => {
-							pianoEditMode = "global";
-							if (globalPianoUnavailable) loadGlobalPianoKeys();
-						}}
-					>
-						Global Defaults
-					</button>
-				</div>
-			</div>
-
-			<!-- Keyboard Visual -->
-			<div class="relative w-full h-24 bg-neutral-950 rounded-lg border border-neutral-700 overflow-hidden">
-				<!-- 15 White Keys -->
-				<div class="flex w-full h-full">
-					{#each WHITE_KEYS as key}
-						{@const eff = effectivePianoSlot(profile.piano_keys, globalPianoKeys, key.index)}
-						{@const isSelected = selectedPianoKey === key.index}
-						<button
-							type="button"
-							class="relative flex-1 h-full flex flex-col justify-end items-center pb-1.5 border-r border-neutral-400/60 last:border-r-0 transition-colors cursor-pointer {isSelected
-								? 'bg-sky-100'
-								: 'bg-neutral-200 hover:bg-white'}"
-							title={`${key.name}${eff.instance ? `: ${eff.instance.action.name} (${eff.source})` : " (unbound)"}`}
-							on:click|stopPropagation={() => selectPianoKey(key.index)}
-							on:dragover={handleDragOver}
-							on:drop={(event) => handlePianoDrop(event, key.index)}
-							on:contextmenu|preventDefault|stopPropagation={() => clearPianoKey(key.index)}
-						>
-							{#if eff.source === "override"}
-								<span class="w-2 h-2 rounded-full bg-blue-500 mb-1" title="Profile Override"></span>
-							{:else if eff.source === "global"}
-								<span class="w-2 h-2 rounded-full bg-emerald-500 mb-1" title="Global Default"></span>
-							{/if}
-							<span class="text-[9px] font-mono font-semibold text-neutral-700 leading-none">{key.name}</span>
-						</button>
-					{/each}
-				</div>
-
-				<!-- 10 Black Keys Overlaid -->
-				{#each BLACK_KEYS as key}
+		<div class="relative w-full h-20 bg-neutral-950 rounded-lg border border-neutral-700 overflow-hidden">
+			<div class="flex w-full h-full">
+				{#each WHITE_KEYS as key}
 					{@const eff = effectivePianoSlot(profile.piano_keys, globalPianoKeys, key.index)}
 					{@const isSelected = selectedPianoKey === key.index}
-					{@const leftPct = ((key.whiteIndex + 1) / WHITE_KEYS.length) * 100}
-					<button
-						type="button"
-						class="absolute top-0 -translate-x-1/2 w-[4.4%] h-[60%] z-10 flex flex-col justify-end items-center pb-1 rounded-b-md border transition-colors cursor-pointer {isSelected
-							? 'bg-neutral-700 border-blue-400'
-							: 'bg-neutral-900 hover:bg-neutral-800 border-neutral-700'}"
-						style={`left: ${leftPct}%;`}
-						title={`${key.name}${eff.instance ? `: ${eff.instance.action.name} (${eff.source})` : " (unbound)"}`}
+					{@const pianoKeyId = `Piano:${key.index}`}
+					<!-- svelte-ignore a11y-click-events-have-key-events -->
+					<div
+						role="button"
+						tabindex="0"
+						class="relative flex-1 h-full flex flex-col justify-end items-center pb-1 border-r border-neutral-400/60 last:border-r-0 transition-colors cursor-pointer {dragTarget === pianoKeyId
+							? 'bg-blue-300 ring-2 ring-inset ring-blue-500'
+							: isSelected
+								? 'bg-sky-100'
+								: 'bg-neutral-200 hover:bg-white'}"
+						title={`${key.name}${eff.instance ? `: ${eff.instance.action.name} (${eff.source})` : ""}`}
 						on:click|stopPropagation={() => selectPianoKey(key.index)}
-						on:dragover={handleDragOver}
+						on:dragover={(event) => handleDragOver(event, pianoKeyId)}
+						on:dragleave={(event) => handleDragLeave(event, pianoKeyId)}
 						on:drop={(event) => handlePianoDrop(event, key.index)}
 						on:contextmenu|preventDefault|stopPropagation={() => clearPianoKey(key.index)}
 					>
 						{#if eff.source === "override"}
-							<span class="w-1.5 h-1.5 rounded-full bg-blue-400 mb-0.5" title="Profile Override"></span>
+							<span class="w-1.5 h-1.5 rounded-full bg-blue-500 mb-0.5"></span>
 						{:else if eff.source === "global"}
-							<span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mb-0.5" title="Global Default"></span>
+							<span class="w-1.5 h-1.5 rounded-full bg-emerald-500 mb-0.5"></span>
 						{/if}
-						<span class="text-[8px] font-mono text-neutral-400 leading-none">{key.name.replace(/\d/, "")}</span>
-					</button>
+						<span class="text-[9px] font-mono font-semibold text-neutral-700 leading-none pointer-events-none">{key.name}</span>
+					</div>
 				{/each}
 			</div>
 
-			<!-- Selected Key Status Strip -->
-			<div class="flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-400 min-h-6">
-				{#if selectedPianoDef && selectedPianoEffective}
-					<div class="flex items-center gap-2">
-						<span class="font-mono font-semibold text-neutral-200">{selectedPianoDef.name}</span>
-						{#if selectedPianoEffective.instance}
-							<span class="text-neutral-300">{selectedPianoEffective.instance.action.name}</span>
-							<span
-								class="px-1.5 py-0.5 text-[10px] rounded font-medium {selectedPianoEffective.source === 'override'
-									? 'bg-blue-500/20 text-blue-300'
-									: 'bg-emerald-500/20 text-emerald-300'}"
-							>
-								{selectedPianoEffective.source === "override" ? "Override" : "Global"}
-							</span>
-						{:else}
-							<span>Unbound — drag an action onto this key</span>
-						{/if}
-					</div>
-					{#if (pianoEditMode === "override" && profile.piano_keys?.[selectedPianoDef.index]) || (pianoEditMode === "global" && globalPianoKeys[selectedPianoDef.index])}
-						<button
-							type="button"
-							class="px-2 py-0.5 text-xs bg-neutral-700 hover:bg-red-600/70 text-neutral-200 rounded border border-neutral-600 cursor-pointer"
-							on:click|stopPropagation={() => clearPianoKey(selectedPianoDef.index)}
-						>
-							Clear {pianoEditMode === "override" ? "Override" : "Global"}
-						</button>
+			{#each BLACK_KEYS as key}
+				{@const eff = effectivePianoSlot(profile.piano_keys, globalPianoKeys, key.index)}
+				{@const isSelected = selectedPianoKey === key.index}
+				{@const pianoKeyId = `Piano:${key.index}`}
+				{@const leftPct = ((key.whiteIndex + 1) / WHITE_KEYS.length) * 100}
+				<!-- svelte-ignore a11y-click-events-have-key-events -->
+				<div
+					role="button"
+					tabindex="0"
+					class="absolute top-0 -translate-x-1/2 w-[4.4%] h-[58%] z-10 flex flex-col justify-end items-center pb-0.5 rounded-b-md border transition-colors cursor-pointer {dragTarget === pianoKeyId
+						? 'bg-blue-600 border-blue-300'
+						: isSelected
+							? 'bg-neutral-700 border-blue-400'
+							: 'bg-neutral-900 hover:bg-neutral-800 border-neutral-700'}"
+					style={`left: ${leftPct}%;`}
+					title={`${key.name}${eff.instance ? `: ${eff.instance.action.name} (${eff.source})` : ""}`}
+					on:click|stopPropagation={() => selectPianoKey(key.index)}
+					on:dragover={(event) => handleDragOver(event, pianoKeyId)}
+					on:dragleave={(event) => handleDragLeave(event, pianoKeyId)}
+					on:drop={(event) => handlePianoDrop(event, key.index)}
+					on:contextmenu|preventDefault|stopPropagation={() => clearPianoKey(key.index)}
+				>
+					{#if eff.source === "override"}
+						<span class="w-1.5 h-1.5 rounded-full bg-blue-400 mb-0.5 pointer-events-none"></span>
+					{:else if eff.source === "global"}
+						<span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mb-0.5 pointer-events-none"></span>
 					{/if}
-				{:else}
-					<span>Drag any action onto a piano key to bind ({pianoEditMode === "override" ? "Profile Override" : "Global Default"}). Right-click a key to clear.</span>
-				{/if}
-
-				{#if pianoError}
-					<span class="text-red-400">{pianoError}</span>
-				{/if}
-			</div>
+					<span class="text-[8px] font-mono text-neutral-400 leading-none pointer-events-none">{key.name.replace(/\d/, "")}</span>
+				</div>
+			{/each}
 		</div>
 	</div>
 </div>

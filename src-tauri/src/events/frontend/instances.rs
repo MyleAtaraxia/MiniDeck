@@ -34,6 +34,7 @@ pub async fn create_instance(app: AppHandle, mut action: Action, context: Contex
 			current_state: 0,
 			settings: serde_json::Value::Object(serde_json::Map::new()),
 			children: None,
+			pad_force: None,
 		};
 		children.push(instance.clone());
 
@@ -64,6 +65,7 @@ pub async fn create_instance(app: AppHandle, mut action: Action, context: Contex
 			} else {
 				None
 			},
+			pad_force: None,
 		};
 
 		*slot = Some(instance.clone());
@@ -73,6 +75,8 @@ pub async fn create_instance(app: AppHandle, mut action: Action, context: Contex
 		drop(locks);
 		if context.controller == "PianoKey" {
 			crate::minilab3::piano::on_override_added(&context.device, context.position).await;
+		} else if context.device.starts_with("ml3-") && context.controller == "Keypad" {
+			crate::minilab3::driver::set_pad_velocity_override(context.position, None);
 		}
 		let _ = crate::events::outbound::will_appear::will_appear(&instance).await;
 
@@ -170,6 +174,14 @@ pub async fn move_instance(source: Context, destination: Context, retain: bool) 
 	}
 
 	save_profile_now(&destination.device, &mut locks).await?;
+	drop(locks);
+
+	if destination.device.starts_with("ml3-") && destination.controller == "Keypad" {
+		if !retain {
+			crate::minilab3::driver::set_pad_velocity_override(source.position, None);
+		}
+		crate::minilab3::driver::set_pad_velocity_override(destination.position, new.pad_force);
+	}
 
 	Ok(Some(new))
 }
@@ -196,6 +208,8 @@ pub async fn remove_instance(context: ActionContext) -> Result<(), Error> {
 		drop(locks);
 		if context.controller == "PianoKey" {
 			crate::minilab3::piano::on_override_removed(&context.device, context.position).await;
+		} else if context.device.starts_with("ml3-") && context.controller == "Keypad" {
+			crate::minilab3::driver::set_pad_velocity_override(context.position, None);
 		}
 		return Ok(());
 	} else {
@@ -264,6 +278,22 @@ pub async fn set_state(context: ActionContext, index: u16, state: ActionState) -
 	let clone = reference.clone();
 	save_profile_now(&context.device, &mut locks).await?;
 	crate::events::outbound::states::title_parameters_did_change(&clone, index).await?;
+	Ok(())
+}
+
+#[command]
+pub async fn set_pad_force(context: ActionContext, pad_force: Option<u8>) -> Result<(), Error> {
+	let clamped = pad_force.map(|v| v.clamp(1, 127));
+	let mut locks = acquire_locks_mut().await;
+	let Some(reference) = get_instance_mut(&context, &mut locks).await? else {
+		return Ok(());
+	};
+	reference.pad_force = clamped;
+	save_profile_now(&context.device, &mut locks).await?;
+	drop(locks);
+	if context.device.starts_with("ml3-") && context.controller == "Keypad" {
+		crate::minilab3::driver::set_pad_velocity_override(context.position, clamped);
+	}
 	Ok(())
 }
 

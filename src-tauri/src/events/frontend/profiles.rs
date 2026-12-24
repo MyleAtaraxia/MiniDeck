@@ -89,6 +89,7 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 
 	if device.starts_with("ml3-") {
 		crate::minilab3::faders::on_profile_switched().await;
+		crate::minilab3::driver::sync_pad_velocity_overrides().await;
 		if changed {
 			crate::minilab3::piano::on_profile_switched(&device, &old_piano_overrides, &new_piano_overrides).await;
 		}

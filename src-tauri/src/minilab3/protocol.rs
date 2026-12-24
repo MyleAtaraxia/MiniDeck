@@ -18,6 +18,9 @@ pub const ENCODER_CCS: [u8; 8] = [86, 87, 89, 90, 110, 111, 116, 117];
 /// DAW-mode CC numbers for the 4 faders (absolute 0..=127).
 pub const FADER_CCS: [u8; 4] = [14, 15, 30, 31];
 
+/// Arturia/User-mode CC numbers for the 4 faders (absolute 0..=127).
+pub const ARTURIA_FADER_CCS: [u8; 4] = [82, 83, 85, 17];
+
 pub const MAIN_ENCODER_TURN_CC: u8 = 28;
 pub const MAIN_ENCODER_CLICK_CC: u8 = 118;
 pub const SHIFT_CC: u8 = 27;
@@ -65,11 +68,16 @@ pub enum MiniLabEvent {
 	PianoKey { key: u8, pressed: bool },
 }
 
-/// Stateful MIDI decoder tracking active pad bank and Shift modifier.
+/// Stateful MIDI decoder tracking active pad bank, Shift modifier, and pad velocity thresholds.
 #[derive(Clone, Debug)]
 pub struct ProtocolState {
 	pub bank: PadBank,
 	pub shift_held: bool,
+	pub pad_velocity_threshold: u8,
+	/// Per-pad velocity threshold overrides (0 = use global `pad_velocity_threshold`, 1..=127 = override).
+	pub pad_velocity_overrides: [u8; 16],
+	active_pads: [bool; 16],
+	active_shift_encoders: [bool; 8],
 }
 
 impl Default for ProtocolState {
@@ -77,6 +85,10 @@ impl Default for ProtocolState {
 		Self {
 			bank: PadBank::A,
 			shift_held: false,
+			pad_velocity_threshold: 1,
+			pad_velocity_overrides: [0; 16],
+			active_pads: [false; 16],
+			active_shift_encoders: [false; 8],
 		}
 	}
 }
@@ -101,30 +113,41 @@ impl ProtocolState {
 			// Channel 10 Note On / Note Off -> Pads (Bank A: 36..=43, Bank B: 44..=51)
 			0x99 | 0x89 => {
 				let pressed = status == 0x99 && data2 > 0;
-				if (PAD_BANK_A_NOTE_START..PAD_BANK_A_NOTE_START + 8).contains(&data1) {
+				let pad_info = if (PAD_BANK_A_NOTE_START..PAD_BANK_A_NOTE_START + 8).contains(&data1) {
 					let pad_idx = data1 - PAD_BANK_A_NOTE_START;
-					if self.bank != PadBank::A {
-						self.bank = PadBank::A;
-						events.push(MiniLabEvent::BankChanged { bank: PadBank::A });
-					}
-					if self.shift_held {
-						events.push(MiniLabEvent::EncoderPress { index: pad_idx, pressed });
-					} else {
-						events.push(MiniLabEvent::Pad { position: pad_idx, pressed });
-					}
+					Some((PadBank::A, pad_idx, pad_idx))
 				} else if (PAD_BANK_B_NOTE_START..PAD_BANK_B_NOTE_START + 8).contains(&data1) {
 					let pad_idx = data1 - PAD_BANK_B_NOTE_START;
-					if self.bank != PadBank::B {
-						self.bank = PadBank::B;
-						events.push(MiniLabEvent::BankChanged { bank: PadBank::B });
+					Some((PadBank::B, pad_idx, 8 + pad_idx))
+				} else {
+					None
+				};
+
+				if let Some((bank, pad_idx, pos)) = pad_info {
+					if self.bank != bank {
+						self.bank = bank;
+						events.push(MiniLabEvent::BankChanged { bank });
 					}
-					if self.shift_held {
-						events.push(MiniLabEvent::EncoderPress { index: pad_idx, pressed });
+					if pressed {
+						let override_thr = self.pad_velocity_overrides[pos as usize];
+						let threshold = if override_thr > 0 { override_thr } else { self.pad_velocity_threshold }.clamp(1, 127);
+						if data2 < threshold {
+							return events;
+						}
+						if self.shift_held {
+							self.active_shift_encoders[pad_idx as usize] = true;
+							events.push(MiniLabEvent::EncoderPress { index: pad_idx, pressed: true });
+						} else {
+							self.active_pads[pos as usize] = true;
+							events.push(MiniLabEvent::Pad { position: pos, pressed: true });
+						}
 					} else {
-						events.push(MiniLabEvent::Pad {
-							position: 8 + pad_idx,
-							pressed,
-						});
+						if std::mem::take(&mut self.active_shift_encoders[pad_idx as usize]) {
+							events.push(MiniLabEvent::EncoderPress { index: pad_idx, pressed: false });
+						}
+						if std::mem::take(&mut self.active_pads[pos as usize]) {
+							events.push(MiniLabEvent::Pad { position: pos, pressed: false });
+						}
 					}
 				}
 			}
@@ -140,8 +163,8 @@ impl ProtocolState {
 				}
 			}
 
-			// Channel 1 Control Change -> Encoders, Faders, Main Encoder, Shift
-			0xB0 => {
+			// Control Change on any channel -> Encoders, Faders (DAW + Arturia mode), Main Encoder, Shift
+			0xB0..=0xBF => {
 				if data1 == SHIFT_CC {
 					let held = data2 > 0;
 					if self.shift_held != held {
@@ -160,7 +183,11 @@ impl ProtocolState {
 					if ticks != 0 {
 						events.push(MiniLabEvent::EncoderRotate { index: index as u8, ticks });
 					}
-				} else if let Some(index) = FADER_CCS.iter().position(|&cc| cc == data1) {
+				} else if let Some(index) = FADER_CCS
+					.iter()
+					.position(|&cc| cc == data1)
+					.or_else(|| ARTURIA_FADER_CCS.iter().position(|&cc| cc == data1))
+				{
 					events.push(MiniLabEvent::Fader {
 						index: index as u8,
 						value: data2.min(127),
@@ -355,12 +382,43 @@ mod tests {
 	}
 
 	#[test]
+	fn pad_velocity_threshold_filters_light_taps() {
+		let mut state = ProtocolState::new();
+		state.pad_velocity_threshold = 60;
+
+		// Below threshold -> ignored on press and release
+		assert!(state.decode_message(&[0x99, 36, 40]).is_empty());
+		assert!(state.decode_message(&[0x89, 36, 0]).is_empty());
+
+		// At threshold -> triggers press and release
+		assert_eq!(state.decode_message(&[0x99, 36, 60]), vec![MiniLabEvent::Pad { position: 0, pressed: true }]);
+		assert_eq!(state.decode_message(&[0x89, 36, 0]), vec![MiniLabEvent::Pad { position: 0, pressed: false }]);
+
+		// Shift released before pad released still releases EncoderPress cleanly
+		assert_eq!(state.decode_message(&[0xB0, SHIFT_CC, 127]), vec![MiniLabEvent::Shift { held: true }]);
+		assert_eq!(state.decode_message(&[0x99, 37, 90]), vec![MiniLabEvent::EncoderPress { index: 1, pressed: true }]);
+		assert_eq!(state.decode_message(&[0xB0, SHIFT_CC, 0]), vec![MiniLabEvent::Shift { held: false }]);
+		assert_eq!(state.decode_message(&[0x89, 37, 0]), vec![MiniLabEvent::EncoderPress { index: 1, pressed: false }]);
+
+		// Per-pad override beats global threshold in both directions
+		state.pad_velocity_overrides[0] = 100;
+		state.pad_velocity_overrides[1] = 20;
+		assert!(state.decode_message(&[0x99, 36, 80]).is_empty());
+		assert_eq!(state.decode_message(&[0x99, 36, 100]), vec![MiniLabEvent::Pad { position: 0, pressed: true }]);
+		assert_eq!(state.decode_message(&[0x89, 36, 0]), vec![MiniLabEvent::Pad { position: 0, pressed: false }]);
+		assert_eq!(state.decode_message(&[0x99, 37, 25]), vec![MiniLabEvent::Pad { position: 1, pressed: true }]);
+		assert_eq!(state.decode_message(&[0x89, 37, 0]), vec![MiniLabEvent::Pad { position: 1, pressed: false }]);
+	}
+
+	#[test]
 	fn decode_encoders_faders_main_and_piano() {
 		let mut state = ProtocolState::new();
 		assert_eq!(state.decode_message(&[0xB0, 86, 66]), vec![MiniLabEvent::EncoderRotate { index: 0, ticks: 2 }]);
 		assert_eq!(state.decode_message(&[0xB0, 117, 61]), vec![MiniLabEvent::EncoderRotate { index: 7, ticks: -3 }]);
 		assert_eq!(state.decode_message(&[0xB0, 14, 100]), vec![MiniLabEvent::Fader { index: 0, value: 100 }]);
 		assert_eq!(state.decode_message(&[0xB0, 31, 0]), vec![MiniLabEvent::Fader { index: 3, value: 0 }]);
+		assert_eq!(state.decode_message(&[0xB0, 82, 64]), vec![MiniLabEvent::Fader { index: 0, value: 64 }]);
+		assert_eq!(state.decode_message(&[0xBF, 17, 127]), vec![MiniLabEvent::Fader { index: 3, value: 127 }]);
 		assert_eq!(state.decode_message(&[0xB0, 28, 65]), vec![MiniLabEvent::MainEncoderRotate { ticks: 1 }]);
 		assert_eq!(state.decode_message(&[0xB0, 118, 127]), vec![MiniLabEvent::MainEncoderClick { pressed: true }]);
 		assert_eq!(state.decode_message(&[0x90, 48, 90]), vec![MiniLabEvent::PianoKey { key: 0, pressed: true }]);

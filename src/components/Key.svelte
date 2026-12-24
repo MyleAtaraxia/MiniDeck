@@ -56,6 +56,7 @@
 	export let active: boolean = true;
 	export let scale: number = 1;
 	export let isTouchPoint: boolean = false;
+	export let isFader: boolean = false;
 	let pressed: boolean = false;
 
 	let state: ActionState | undefined;
@@ -196,7 +197,9 @@
 		canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
 		slot = slot;
 	}
-	$: if ($settings?.rotation != undefined) {
+	let lastRotation: number | undefined;
+	$: if ($settings?.rotation != undefined && $settings.rotation !== lastRotation) {
+		lastRotation = $settings.rotation;
 		clearAndRedraw();
 	}
 
@@ -215,7 +218,8 @@
 		class="relative border-3 border-neutral-700 rounded-3xl outline-none outline-offset-2 outline-blue-500"
 		style={`margin: ${-((size + 3 * 2 /* border */ - 132) /* desired outer size */ / 2)}px;`}
 		class:outline-solid={active && ((slot && $inspectedInstance == slot.context) || (context && $inspectedInstance == context))}
-		class:rounded-full!={context?.controller == "Encoder"}
+		class:rounded-full!={context?.controller == "Encoder" && !isFader}
+		class:rounded-xl!={isFader}
 		class:rounded-lg!={context?.controller == "Infobar"}
 		class:bg-black={slot != null}
 		{width}
@@ -235,7 +239,11 @@
 			else if (e.key == "F2") edit();
 			else if ((e.ctrlKey || e.metaKey) && e.key == "c") copy();
 			else if ((e.ctrlKey || e.metaKey) && e.key == "v") paste();
-			else if (e.key == "Delete") clear();
+			else if (e.key == "Delete") {
+				e.preventDefault();
+				e.stopPropagation();
+				clear();
+			}
 			else if (e.key == "ContextMenu" || (e.shiftKey && e.key == "F10")) contextMenu(e);
 		}}
 		on:keyup|stopPropagation={(e) => {

@@ -5,7 +5,43 @@ use crate::shared::{DEVICES, FaderBinding, FaderMode};
 
 use std::sync::LazyLock;
 
+use serde::Serialize;
+use tauri::Emitter;
 use tokio::sync::Mutex;
+
+#[derive(Clone, Serialize)]
+pub struct FaderUpdateEvent {
+	pub index: u8,
+	pub percent: u8,
+	pub cue: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct AudioOverview {
+	pub master_percent: Option<u8>,
+	pub mic_percent: Option<u8>,
+	pub sessions: Vec<String>,
+}
+
+fn emit_fader_update(index: u8, percent: u8, cue: Option<String>) {
+	if let Some(app) = crate::APP_HANDLE.get() {
+		let _ = app.emit("minilab3_fader_update", FaderUpdateEvent { index, percent, cue });
+	}
+}
+
+pub async fn get_audio_overview() -> AudioOverview {
+	tokio::task::spawn_blocking(|| AudioOverview {
+		master_percent: audio::get_master_volume().ok().map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u8),
+		mic_percent: audio::get_mic_volume().ok().map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u8),
+		sessions: audio::list_audio_sessions().unwrap_or_default(),
+	})
+	.await
+	.unwrap_or(AudioOverview {
+		master_percent: None,
+		mic_percent: None,
+		sessions: Vec::new(),
+	})
+}
 
 pub const FADER_COUNT: usize = 4;
 pub const TAKEOVER_TOLERANCE: u8 = 2;
@@ -132,8 +168,40 @@ pub async fn on_fader_change(device_id: &str, fader_idx: u8, value: u8) {
 	}
 	let value = value.min(127);
 	let pct = ((value as u32 * 100) / 127) as u8;
+	let encoder_position = 8 + fader_idx;
+
+	// Native Stream Deck+ Encoder slot (sliders[8..12]) takes precedence so any plugin/integration works.
+	if let Some(label) = driver::get_slot_label("Encoder", encoder_position).await {
+		let ticks = {
+			let mut states = FADER_STATES.lock().await;
+			let prev = states[fader_idx as usize].last_physical;
+			states[fader_idx as usize].last_physical = Some(value);
+			dial_adapter_ticks(prev, value, 1)
+		};
+		if ticks != 0 {
+			let res = inbound::devices::encoder_change(inbound::PayloadEvent {
+				payload: inbound::devices::TicksPayload {
+					device: device_id.to_owned(),
+					position: encoder_position,
+					ticks,
+				},
+			})
+			.await;
+			if let Err(error) = res {
+				log::warn!("MiniLab 3 fader encoder error: {error}");
+			}
+			driver::update_oled(label, format!("{pct}%"), Some(value), false).await;
+		}
+		emit_fader_update(fader_idx, pct, None);
+		return;
+	}
 
 	let Some(binding) = active_fader_binding(device_id, fader_idx).await else {
+		{
+			let mut states = FADER_STATES.lock().await;
+			states[fader_idx as usize].last_physical = Some(value);
+		}
+		emit_fader_update(fader_idx, pct, None);
 		driver::update_oled(format!("Fader {}", fader_idx + 1), format!("{pct}%"), Some(value), false).await;
 		return;
 	};
@@ -161,6 +229,7 @@ pub async fn on_fader_change(device_id: &str, fader_idx: u8, value: u8) {
 			}
 			driver::update_oled(label, format!("Dial {} ({:+})", encoder_position + 1, ticks), Some(value), false).await;
 		}
+		emit_fader_update(fader_idx, pct, None);
 		return;
 	}
 
@@ -201,6 +270,7 @@ pub async fn on_fader_change(device_id: &str, fader_idx: u8, value: u8) {
 				TakeoverDirection::Up => format!("^ Move Up {pct}%->{target_pct}%"),
 				TakeoverDirection::Down => format!("v Move Down {pct}%->{target_pct}%"),
 			};
+			emit_fader_update(fader_idx, pct, Some(cue.clone()));
 			driver::update_oled(label, cue, None, false).await;
 			return;
 		}
@@ -209,13 +279,62 @@ pub async fn on_fader_change(device_id: &str, fader_idx: u8, value: u8) {
 	let level = value as f32 / 127.0;
 	match apply_audio_level(&binding.mode, level).await {
 		Ok(true) => {
+			emit_fader_update(fader_idx, pct, None);
 			driver::update_oled(label, format!("{pct}%"), Some(value), false).await;
 		}
 		Ok(false) => {
+			emit_fader_update(fader_idx, pct, Some("No audio session".to_owned()));
 			driver::update_oled(label, "No audio session", None, false).await;
 		}
 		Err(error) => {
 			log::warn!("MiniLab 3 audio apply failed: {error}");
+		}
+	}
+}
+
+/// Apply a direct UI fader drag (0..=100%) to a fader without soft-takeover gating.
+pub async fn set_fader_percent(device_id: &str, fader_idx: u8, percent: u8) {
+	if fader_idx as usize >= FADER_COUNT {
+		return;
+	}
+	let pct = percent.min(100);
+	let midi_val = ((pct as u32 * 127) / 100) as u8;
+
+	// If a native Encoder action is bound on sliders[8..12], route through on_fader_change.
+	if driver::get_slot_label("Encoder", 8 + fader_idx).await.is_some() {
+		on_fader_change(device_id, fader_idx, midi_val).await;
+		return;
+	}
+
+	let Some(binding) = active_fader_binding(device_id, fader_idx).await else {
+		on_fader_change(device_id, fader_idx, midi_val).await;
+		return;
+	};
+
+	let label = binding_label(&binding);
+	if matches!(binding.mode, FaderMode::DialAdapter { .. }) {
+		on_fader_change(device_id, fader_idx, midi_val).await;
+		return;
+	}
+
+	{
+		let mut states = FADER_STATES.lock().await;
+		states[fader_idx as usize].latched = true;
+		states[fader_idx as usize].last_physical = Some(midi_val);
+	}
+
+	let level = pct as f32 / 100.0;
+	match apply_audio_level(&binding.mode, level).await {
+		Ok(true) => {
+			emit_fader_update(fader_idx, pct, None);
+			driver::update_oled(label, format!("{pct}%"), Some(midi_val), false).await;
+		}
+		Ok(false) => {
+			emit_fader_update(fader_idx, pct, Some("No audio session".to_owned()));
+			driver::update_oled(label, "No audio session", None, false).await;
+		}
+		Err(error) => {
+			log::warn!("MiniLab 3 UI fader apply failed: {error}");
 		}
 	}
 }

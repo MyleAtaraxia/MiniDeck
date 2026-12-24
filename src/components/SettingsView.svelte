@@ -97,6 +97,20 @@
 		</div>
 
 		<div class="flex flex-row items-center m-2 space-x-2">
+			<label for="settings-pad-force" class="text-neutral-400">Pad Force</label>
+			<input
+				type="range"
+				min="1"
+				max="127"
+				value={$settings.pad_velocity_threshold ?? 1}
+				on:input={(e) => invoke("set_pad_velocity_threshold", { threshold: Number(e.currentTarget.value) }).catch(() => {})}
+				on:change={(e) => ($settings.pad_velocity_threshold = Number(e.currentTarget.value))}
+				id="settings-pad-force"
+			/>
+			<span class="text-xs font-mono text-neutral-400 tabular-nums w-7">{$settings.pad_velocity_threshold ?? 1}</span>
+		</div>
+
+		<div class="flex flex-row items-center m-2 space-x-2">
 			<label for="settings-sleep_timeout_minutes" class="text-neutral-400">{$t("settings.sleep_timeout_minutes")}</label>
 			<input
 				type="number"
