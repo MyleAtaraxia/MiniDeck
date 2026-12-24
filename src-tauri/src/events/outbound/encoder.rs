@@ -12,6 +12,8 @@ struct DialRotatePayload {
 	coordinates: Coordinates,
 	ticks: i16,
 	pressed: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	absolute: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -24,6 +26,10 @@ struct DialRotateEvent {
 }
 
 pub async fn dial_rotate(device: &str, index: u8, ticks: i16) -> Result<(), anyhow::Error> {
+	dial_rotate_absolute(device, index, ticks, None).await
+}
+
+pub async fn dial_rotate_absolute(device: &str, index: u8, ticks: i16, absolute: Option<f32>) -> Result<(), anyhow::Error> {
 	let mut locks = acquire_locks_mut().await;
 	let selected_profile = locks.device_stores.get_selected_profile(device)?;
 	let context = ActionContext {
@@ -48,6 +54,7 @@ pub async fn dial_rotate(device: &str, index: u8, ticks: i16) -> Result<(), anyh
 				coordinates: Coordinates { row: 0, column: index },
 				ticks,
 				pressed: false,
+				absolute,
 			},
 		},
 	)

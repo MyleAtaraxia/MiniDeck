@@ -119,6 +119,20 @@ fn set_status(state: &mut DriverState, next: MiniLab3Status) {
 	}
 }
 
+fn is_main_port_name(name: &str) -> bool {
+	let lower = name.to_lowercase();
+	lower.contains("minilab3")
+		&& !lower.contains("midiout2")
+		&& !lower.contains("midiout3")
+		&& !lower.contains("midiout4")
+		&& !lower.contains("midiin2")
+		&& !lower.contains("midiin3")
+		&& !lower.contains("midiin4")
+		&& !lower.contains("din")
+		&& !lower.contains("alv")
+		&& !lower.contains("mcu")
+}
+
 fn is_daw_out_name(name: &str) -> bool {
 	let lower = name.to_lowercase();
 	lower.contains("minilab3") && (lower.contains("midiout2") || lower.contains("daw"))
@@ -129,35 +143,44 @@ fn is_daw_in_name(name: &str) -> bool {
 	lower.contains("minilab3") && (lower.contains("midiin2") || lower.contains("daw"))
 }
 
-fn is_main_in_name(name: &str) -> bool {
-	let lower = name.to_lowercase();
-	lower.contains("minilab3")
-		&& !lower.contains("midiin2")
-		&& !lower.contains("midiin3")
-		&& !lower.contains("midiin4")
-		&& !lower.contains("daw")
-		&& !lower.contains("din")
-		&& !lower.contains("alv")
+fn find_primary_out_port(midi_out: &MidiOutput) -> Option<(MidiOutputPort, String)> {
+	// Prefer main "Minilab3 MIDI" port (carries DAW SysEx, OLED, and Pad RGB LEDs on Windows);
+	// fall back to DAW/MIDIOUT2 if a platform names the DAW port separately.
+	midi_out
+		.ports()
+		.into_iter()
+		.find_map(|port| {
+			let name = midi_out.port_name(&port).ok()?;
+			is_main_port_name(&name).then_some((port, name))
+		})
+		.or_else(|| {
+			midi_out.ports().into_iter().find_map(|port| {
+				let name = midi_out.port_name(&port).ok()?;
+				is_daw_out_name(&name).then_some((port, name))
+			})
+		})
 }
 
-fn find_daw_out_port(midi_out: &MidiOutput) -> Option<(MidiOutputPort, String)> {
-	midi_out.ports().into_iter().find_map(|port| {
-		let name = midi_out.port_name(&port).ok()?;
-		is_daw_out_name(&name).then_some((port, name))
-	})
+fn find_primary_in_port(midi_in: &MidiInput) -> Option<(MidiInputPort, String)> {
+	midi_in
+		.ports()
+		.into_iter()
+		.find_map(|port| {
+			let name = midi_in.port_name(&port).ok()?;
+			is_main_port_name(&name).then_some((port, name))
+		})
+		.or_else(|| {
+			midi_in.ports().into_iter().find_map(|port| {
+				let name = midi_in.port_name(&port).ok()?;
+				is_daw_in_name(&name).then_some((port, name))
+			})
+		})
 }
 
-fn find_daw_in_port(midi_in: &MidiInput) -> Option<(MidiInputPort, String)> {
+fn find_secondary_in_port(midi_in: &MidiInput, primary_name: &str) -> Option<(MidiInputPort, String)> {
 	midi_in.ports().into_iter().find_map(|port| {
 		let name = midi_in.port_name(&port).ok()?;
-		is_daw_in_name(&name).then_some((port, name))
-	})
-}
-
-fn find_main_in_port(midi_in: &MidiInput) -> Option<(MidiInputPort, String)> {
-	midi_in.ports().into_iter().find_map(|port| {
-		let name = midi_in.port_name(&port).ok()?;
-		is_main_in_name(&name).then_some((port, name))
+		(name != primary_name && is_daw_in_name(&name)).then_some((port, name))
 	})
 }
 
@@ -287,7 +310,12 @@ pub(super) async fn get_slot_label(controller: &str, position: u8) -> Option<Str
 		.or_else(|| state.map(|s| s.text.as_str()).filter(|s| !s.trim().is_empty()))
 		.or_else(|| (!instance.action.name.trim().is_empty()).then_some(instance.action.name.as_str()))
 		.unwrap_or("Action");
-	Some(label.trim().replace('\n', " "))
+	let first_line = label
+		.lines()
+		.map(str::trim)
+		.find(|line| !line.is_empty())
+		.unwrap_or("Action");
+	Some(first_line.to_owned())
 }
 
 async fn switch_minilab3_profile(profile_id: &str) {
@@ -339,13 +367,6 @@ async fn handle_midi_event(event: MiniLabEvent) {
 			position,
 		},
 	};
-	let ticks_event = |position, ticks| inbound::PayloadEvent {
-		payload: inbound::devices::TicksPayload {
-			device: DEVICE_ID.to_owned(),
-			position,
-			ticks,
-		},
-	};
 
 	match event {
 		MiniLabEvent::Pad { position, pressed } => {
@@ -363,11 +384,13 @@ async fn handle_midi_event(event: MiniLabEvent) {
 				log::warn!("MiniLab 3 pad event error: {error}");
 			}
 		}
-		MiniLabEvent::EncoderRotate { index, ticks } => {
+		MiniLabEvent::EncoderRotate { index, ticks, value } => {
+			let pct = ((value as u32 * 100) / 127) as u8;
 			if let Some(label) = get_slot_label("Encoder", index).await {
-				update_oled(label, format!("Dial {} ({:+})", index + 1, ticks), None, false).await;
+				update_oled(label, format!("{pct}%"), Some(value), false).await;
 			}
-			if let Err(error) = inbound::devices::encoder_change(ticks_event(index, ticks)).await {
+			let abs_level = (pct as f32) / 100.0;
+			if let Err(error) = crate::events::outbound::encoder::dial_rotate_absolute(DEVICE_ID, index, ticks, Some(abs_level)).await {
 				log::warn!("MiniLab 3 encoder rotate error: {error}");
 			}
 		}
@@ -435,11 +458,15 @@ async fn handle_midi_event(event: MiniLabEvent) {
 
 fn open_connections() -> Result<ActiveConnection, MiniLab3Status> {
 	let midi_out = MidiOutput::new("minideck-ml3-out").map_err(|e| MiniLab3Status::Busy { reason: e.to_string() })?;
-	let (daw_out_port, daw_out_name) = find_daw_out_port(&midi_out).ok_or(MiniLab3Status::Disconnected)?;
+	let all_out: Vec<String> = midi_out.ports().iter().filter_map(|p| midi_out.port_name(p).ok()).collect();
+	let (daw_out_port, daw_out_name) = find_primary_out_port(&midi_out).ok_or(MiniLab3Status::Disconnected)?;
 
 	let mut daw_midi_in = MidiInput::new("minideck-ml3-daw-in").map_err(|e| MiniLab3Status::Busy { reason: e.to_string() })?;
 	daw_midi_in.ignore(Ignore::None);
-	let (daw_in_port, daw_in_name) = find_daw_in_port(&daw_midi_in).ok_or(MiniLab3Status::Disconnected)?;
+	let all_in: Vec<String> = daw_midi_in.ports().iter().filter_map(|p| daw_midi_in.port_name(p).ok()).collect();
+	let (daw_in_port, daw_in_name) = find_primary_in_port(&daw_midi_in).ok_or(MiniLab3Status::Disconnected)?;
+
+	log::info!("MiniLab 3 MIDI ports found — out: {:?}, in: {:?}", all_out, all_in);
 
 	let mut out = midi_out.connect(&daw_out_port, "minideck-daw-out").map_err(|e| MiniLab3Status::Busy {
 		reason: format!("Failed to open {daw_out_name}: {e}"),
@@ -460,14 +487,14 @@ fn open_connections() -> Result<ActiveConnection, MiniLab3Status> {
 			reason: format!("Failed to open {daw_in_name}: {e}"),
 		})?;
 
-	// Main port carries the 25 mini-keys; non-fatal if another app holds only the main port.
-	let main_in = MidiInput::new("minideck-ml3-main-in").ok().and_then(|mut mi| {
+	let primary_in_name = daw_in_name.clone();
+	let main_in = MidiInput::new("minideck-ml3-secondary-in").ok().and_then(|mut mi| {
 		mi.ignore(Ignore::None);
-		let (port, name) = find_main_in_port(&mi)?;
+		let (port, name) = find_secondary_in_port(&mi, &primary_in_name)?;
 		let tx_main = tx.clone();
 		match mi.connect(
 			&port,
-			"minideck-main-in",
+			"minideck-secondary-in",
 			move |_ts, msg, _| {
 				let _ = tx_main.send(msg.to_vec());
 			},
@@ -475,7 +502,7 @@ fn open_connections() -> Result<ActiveConnection, MiniLab3Status> {
 		) {
 			Ok(conn) => Some(conn),
 			Err(error) => {
-				log::warn!("MiniLab 3 main MIDI port {name} unavailable: {error}");
+				log::warn!("MiniLab 3 secondary MIDI port {name} unavailable: {error}");
 				None
 			}
 		}
@@ -505,6 +532,8 @@ fn open_connections() -> Result<ActiveConnection, MiniLab3Status> {
 			}
 		}
 	});
+
+	log::info!("Opened MiniLab 3 DAW ports (out: {daw_out_name}, in: {daw_in_name})");
 
 	Ok(ActiveConnection {
 		out,
@@ -590,6 +619,12 @@ pub async fn poll_device() {
 			super::faders::on_profile_switched().await;
 			super::piano::on_device_connected(DEVICE_ID).await;
 			sync_pad_velocity_overrides().await;
+			// Allow MiniLab 3 firmware to finish switching into DAW mode before writing OLED + LEDs.
+			tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+			{
+				let mut state = STATE.lock().await;
+				let _ = sync_active_bank_leds(&mut state);
+			}
 			let active_profile = crate::store::profiles::DEVICE_STORES
 				.write()
 				.await

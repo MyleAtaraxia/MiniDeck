@@ -178,20 +178,11 @@ pub async fn on_fader_change(device_id: &str, fader_idx: u8, value: u8) {
 			states[fader_idx as usize].last_physical = Some(value);
 			dial_adapter_ticks(prev, value, 1)
 		};
-		if ticks != 0 {
-			let res = inbound::devices::encoder_change(inbound::PayloadEvent {
-				payload: inbound::devices::TicksPayload {
-					device: device_id.to_owned(),
-					position: encoder_position,
-					ticks,
-				},
-			})
-			.await;
-			if let Err(error) = res {
-				log::warn!("MiniLab 3 fader encoder error: {error}");
-			}
-			driver::update_oled(label, format!("{pct}%"), Some(value), false).await;
+		let abs_level = (pct as f32) / 100.0;
+		if let Err(error) = crate::events::outbound::encoder::dial_rotate_absolute(device_id, encoder_position, ticks, Some(abs_level)).await {
+			log::warn!("MiniLab 3 fader encoder error: {error}");
 		}
+		driver::update_oled(label, format!("{pct}%"), Some(value), false).await;
 		emit_fader_update(fader_idx, pct, None);
 		return;
 	}

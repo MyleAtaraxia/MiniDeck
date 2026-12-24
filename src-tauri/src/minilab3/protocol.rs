@@ -8,11 +8,10 @@ pub const DEVICE_NAME: &str = "Arturia MiniLab 3";
 pub const SYSEX_HEADER: [u8; 6] = [0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42];
 pub const SYSEX_END: u8 = 0xF7;
 
-/// DAW-mode pad LED addresses (Bank A: 0x34..=0x3B, Bank B: 0x44..=0x4B).
-pub const BANK_A_PAD_LED_IDS: [u8; 8] = [0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B];
-pub const BANK_B_PAD_LED_IDS: [u8; 8] = [0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B];
+/// DAW-mode physical pad LED addresses (Pads 1..=8: 0x04..=0x0B).
+pub const PAD_LED_IDS: [u8; 8] = [0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B];
 
-/// DAW-mode CC numbers for the 8 endless encoders (relative, centered at 64).
+/// DAW-mode CC numbers for the 8 endless encoders (absolute 0..=127 in MiniLab 3 DAW mode).
 pub const ENCODER_CCS: [u8; 8] = [86, 87, 89, 90, 110, 111, 116, 117];
 
 /// DAW-mode CC numbers for the 4 faders (absolute 0..=127).
@@ -58,7 +57,7 @@ impl PadBank {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MiniLabEvent {
 	Pad { position: u8, pressed: bool },
-	EncoderRotate { index: u8, ticks: i16 },
+	EncoderRotate { index: u8, ticks: i16, value: u8 },
 	EncoderPress { index: u8, pressed: bool },
 	Fader { index: u8, value: u8 },
 	MainEncoderRotate { ticks: i16 },
@@ -78,6 +77,7 @@ pub struct ProtocolState {
 	pub pad_velocity_overrides: [u8; 16],
 	active_pads: [bool; 16],
 	active_shift_encoders: [bool; 8],
+	last_encoder_values: [Option<u8>; 8],
 }
 
 impl Default for ProtocolState {
@@ -89,6 +89,7 @@ impl Default for ProtocolState {
 			pad_velocity_overrides: [0; 16],
 			active_pads: [false; 16],
 			active_shift_encoders: [false; 8],
+			last_encoder_values: [None; 8],
 		}
 	}
 }
@@ -179,9 +180,16 @@ impl ProtocolState {
 				} else if data1 == MAIN_ENCODER_CLICK_CC {
 					events.push(MiniLabEvent::MainEncoderClick { pressed: data2 > 0 });
 				} else if let Some(index) = ENCODER_CCS.iter().position(|&cc| cc == data1) {
-					let ticks = decode_relative_ticks(data2);
-					if ticks != 0 {
-						events.push(MiniLabEvent::EncoderRotate { index: index as u8, ticks });
+					let value = data2.min(127);
+					let prev = self.last_encoder_values[index];
+					if prev != Some(value) {
+						self.last_encoder_values[index] = Some(value);
+						let ticks = prev.map(|p| (value as i16) - (p as i16)).unwrap_or(0);
+						events.push(MiniLabEvent::EncoderRotate {
+							index: index as u8,
+							ticks,
+							value,
+						});
 					}
 				} else if let Some(index) = FADER_CCS
 					.iter()
@@ -224,14 +232,11 @@ pub fn encode_exit_daw_mode() -> Vec<u8> {
 }
 
 /// SysEx message to set a single RGB pad LED (pad_index 0..8, 7-bit RGB 0..=127).
-pub fn encode_pad_rgb(bank: PadBank, pad_index: u8, r: u8, g: u8, b: u8) -> Option<Vec<u8>> {
+pub fn encode_pad_rgb(_bank: PadBank, pad_index: u8, r: u8, g: u8, b: u8) -> Option<Vec<u8>> {
 	if pad_index >= 8 {
 		return None;
 	}
-	let pad_id = match bank {
-		PadBank::A => BANK_A_PAD_LED_IDS[pad_index as usize],
-		PadBank::B => BANK_B_PAD_LED_IDS[pad_index as usize],
-	};
+	let pad_id = PAD_LED_IDS[pad_index as usize];
 	let mut msg = Vec::with_capacity(14);
 	msg.extend_from_slice(&SYSEX_HEADER);
 	msg.extend_from_slice(&[0x02, 0x02, 0x16, pad_id, r.min(127), g.min(127), b.min(127), SYSEX_END]);
@@ -256,18 +261,18 @@ fn sanitize_oled_ascii(text: &str) -> Vec<u8> {
 pub fn encode_oled(line1: &str, line2: &str, progress: Option<u8>, persistent: bool) -> Vec<u8> {
 	let l1 = sanitize_oled_ascii(line1);
 	let l2 = sanitize_oled_ascii(line2);
-	let autohide = if persistent { 0x00 } else { 0x01 };
+	let autohide = if persistent { 0x01 } else { 0x02 };
 
-	let mut msg = Vec::with_capacity(24 + l1.len() + l2.len());
+	let mut msg = Vec::with_capacity(28 + l1.len() + l2.len());
 	msg.extend_from_slice(&SYSEX_HEADER);
 	msg.extend_from_slice(&[0x04, 0x02, 0x60]);
 
 	if let Some(value) = progress {
 		// Fader/progress bar layout
 		msg.extend_from_slice(&[0x1F, 0x04, autohide, value.min(127), 0x00, 0x00]);
-	} else if !persistent {
-		// Transient two-line overlay
-		msg.extend_from_slice(&[0x1F, 0x02, 0x01, 0x00]);
+	} else {
+		// Standard two-line layout (autohide: 0x01 = stay, 0x02 = transient)
+		msg.extend_from_slice(&[0x1F, 0x02, autohide, 0x00]);
 	}
 
 	msg.push(0x01);
@@ -333,10 +338,10 @@ mod tests {
 	#[test]
 	fn pad_rgb_sysex_encoding_and_clamping() {
 		let a0 = encode_pad_rgb(PadBank::A, 0, 200, 64, 0).unwrap();
-		assert_eq!(a0, vec![0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x02, 0x02, 0x16, 0x34, 127, 64, 0, 0xF7]);
+		assert_eq!(a0, vec![0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x02, 0x02, 0x16, 0x04, 127, 64, 0, 0xF7]);
 
 		let b7 = encode_pad_rgb(PadBank::B, 7, 10, 20, 30).unwrap();
-		assert_eq!(b7, vec![0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x02, 0x02, 0x16, 0x4B, 10, 20, 30, 0xF7]);
+		assert_eq!(b7, vec![0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x02, 0x02, 0x16, 0x0B, 10, 20, 30, 0xF7]);
 
 		assert!(encode_pad_rgb(PadBank::A, 8, 127, 127, 127).is_none());
 	}
@@ -347,12 +352,12 @@ mod tests {
 		assert_eq!(
 			persistent,
 			vec![
-				0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x04, 0x02, 0x60, 0x01, b'M', b'i', b'n', b'i', b'D', b'e', b'c', b'k', 0x00, 0x02, b'D', b'e', b'f', b'a', b'u', b'l', b't', 0x00, 0xF7
+				0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x04, 0x02, 0x60, 0x1F, 0x02, 0x01, 0x00, 0x01, b'M', b'i', b'n', b'i', b'D', b'e', b'c', b'k', 0x00, 0x02, b'D', b'e', b'f', b'a', b'u', b'l', b't', 0x00, 0xF7
 			]
 		);
 
 		let with_bar = encode_oled("Fader 1", "50%", Some(64), false);
-		assert!(with_bar.starts_with(&[0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x04, 0x02, 0x60, 0x1F, 0x04, 0x01, 64, 0x00, 0x00, 0x01]));
+		assert!(with_bar.starts_with(&[0xF0, 0x00, 0x20, 0x6B, 0x7F, 0x42, 0x04, 0x02, 0x60, 0x1F, 0x04, 0x02, 64, 0x00, 0x00, 0x01]));
 		assert_eq!(*with_bar.last().unwrap(), 0xF7);
 	}
 
@@ -413,8 +418,10 @@ mod tests {
 	#[test]
 	fn decode_encoders_faders_main_and_piano() {
 		let mut state = ProtocolState::new();
-		assert_eq!(state.decode_message(&[0xB0, 86, 66]), vec![MiniLabEvent::EncoderRotate { index: 0, ticks: 2 }]);
-		assert_eq!(state.decode_message(&[0xB0, 117, 61]), vec![MiniLabEvent::EncoderRotate { index: 7, ticks: -3 }]);
+		assert_eq!(state.decode_message(&[0xB0, 86, 60]), vec![MiniLabEvent::EncoderRotate { index: 0, ticks: 0, value: 60 }]);
+		assert_eq!(state.decode_message(&[0xB0, 86, 62]), vec![MiniLabEvent::EncoderRotate { index: 0, ticks: 2, value: 62 }]);
+		assert_eq!(state.decode_message(&[0xB0, 86, 59]), vec![MiniLabEvent::EncoderRotate { index: 0, ticks: -3, value: 59 }]);
+		assert_eq!(state.decode_message(&[0xB0, 117, 10]), vec![MiniLabEvent::EncoderRotate { index: 7, ticks: 0, value: 10 }]);
 		assert_eq!(state.decode_message(&[0xB0, 14, 100]), vec![MiniLabEvent::Fader { index: 0, value: 100 }]);
 		assert_eq!(state.decode_message(&[0xB0, 31, 0]), vec![MiniLabEvent::Fader { index: 3, value: 0 }]);
 		assert_eq!(state.decode_message(&[0xB0, 82, 64]), vec![MiniLabEvent::Fader { index: 0, value: 64 }]);
