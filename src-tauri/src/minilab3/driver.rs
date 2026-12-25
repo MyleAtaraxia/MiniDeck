@@ -58,6 +58,7 @@ struct DriverState {
 	brightness: u8,
 	pad_colors: [(u8, u8, u8); 16],
 	last_oled: (String, String, Option<u8>),
+	last_activity: std::time::Instant,
 }
 
 impl Default for DriverState {
@@ -71,6 +72,7 @@ impl Default for DriverState {
 			brightness: 100,
 			pad_colors: [(0, 0, 0); 16],
 			last_oled: ("MiniDeck".to_owned(), "Default".to_owned(), None),
+			last_activity: std::time::Instant::now(),
 		}
 	}
 }
@@ -262,7 +264,28 @@ fn send_oled_internal(state: &mut DriverState, line1: String, line2: String, pro
 /// Update the MiniLab 3 OLED screen and emit `"minilab3_oled_update"`.
 pub async fn update_oled(line1: impl Into<String>, line2: impl Into<String>, progress: Option<u8>, persistent: bool) {
 	let mut state = STATE.lock().await;
+	state.last_activity = std::time::Instant::now();
 	send_oled_internal(&mut state, line1.into(), line2.into(), progress, persistent);
+}
+
+pub(super) async fn idle_snapshot() -> Option<(PadBank, std::time::Duration)> {
+	let state = STATE.lock().await;
+	if state.conn.is_some() && !state.paused && state.status == MiniLab3Status::Connected {
+		Some((state.bank, state.last_activity.elapsed()))
+	} else {
+		None
+	}
+}
+
+pub(super) async fn update_idle_oled(line1: String, line2: String, progress: Option<u8>) {
+	let mut state = STATE.lock().await;
+	if state.conn.is_none() || state.paused || state.status != MiniLab3Status::Connected {
+		return;
+	}
+	if state.last_oled.0 == line1 && state.last_oled.1 == line2 && state.last_oled.2 == progress {
+		return;
+	}
+	send_oled_internal(&mut state, line1, line2, progress, true);
 }
 
 /// Handle fader changes (0..4, value 0..=127) via WASAPI / soft takeover / dial adapter.

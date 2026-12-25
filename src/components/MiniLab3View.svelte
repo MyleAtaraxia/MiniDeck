@@ -605,14 +605,36 @@
 			</div>
 		</div>
 
-		<div class="flex items-center gap-2 px-2.5 py-1 bg-neutral-950 border border-neutral-800 rounded-md font-mono text-[11px] text-sky-100">
-			<span class="font-semibold truncate max-w-[100px]">{oled.line1 || "MiniDeck"}</span>
-			<span class="text-neutral-600">·</span>
-			<span class="text-sky-300/90 truncate max-w-[120px]">{oled.line2 || profile.id}</span>
-			{#if oledProgressPct !== null}
-				<div class="w-12 h-1.5 bg-neutral-800 rounded-xs overflow-hidden shrink-0">
-					<div class="h-full bg-sky-300" style={`width: ${oledProgressPct}%;`}></div>
-				</div>
+		<div class="flex items-center gap-1.5">
+			<div class="flex items-center gap-2 px-2.5 py-1 bg-neutral-950 border border-neutral-800 rounded-md font-mono text-[11px] text-sky-100">
+				<span class="font-semibold truncate max-w-[130px]">{oled.line1 || "MiniDeck"}</span>
+				<span class="text-neutral-600">·</span>
+				<span class="text-sky-300/90 truncate max-w-[130px]">{oled.line2 || profile.id}</span>
+				{#if oledProgressPct !== null}
+					<div class="w-12 h-1.5 bg-neutral-800 rounded-xs overflow-hidden shrink-0">
+						<div class="h-full bg-sky-300" style={`width: ${oledProgressPct}%;`}></div>
+					</div>
+				{/if}
+			</div>
+
+			{#if $settings}
+				<select
+					aria-label="OLED idle display mode"
+					title="OLED idle screen mode"
+					value={$settings.oled_idle_mode ?? "cycle"}
+					on:change={(e) => {
+						if ($settings) $settings.oled_idle_mode = e.currentTarget.value;
+					}}
+					on:click|stopPropagation
+					on:pointerdown|stopPropagation
+					class="px-1.5 py-1 text-[11px] rounded-md bg-neutral-900 border border-neutral-700 text-neutral-300 hover:text-white cursor-pointer"
+				>
+					<option value="cycle">Cycle</option>
+					<option value="clock">Clock</option>
+					<option value="stats">Stats</option>
+					<option value="media">Media</option>
+					<option value="profile">Profile</option>
+				</select>
 			{/if}
 		</div>
 

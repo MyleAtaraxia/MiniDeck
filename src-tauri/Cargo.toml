@@ -63,6 +63,8 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = "0.61"
 windows = { version = "0.62", features = [
+    "Foundation",
+    "Media_Control",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",

@@ -29,6 +29,7 @@ pub async fn set_settings(_app: AppHandle, mut settings: crate::store::Settings)
 
 	settings.pad_velocity_threshold = settings.pad_velocity_threshold.clamp(1, 127);
 	crate::minilab3::set_pad_velocity_threshold(settings.pad_velocity_threshold);
+	crate::minilab3::set_oled_idle_mode(&settings.oled_idle_mode);
 	crate::events::outbound::devices::set_brightness(settings.brightness).await?;
 	crate::device_sleep::update_sleep_timeout_minutes(settings.sleep_timeout_minutes).await?;
 	crate::device_sleep::update_sleep_when_computer_locked(settings.sleep_when_computer_locked).await?;

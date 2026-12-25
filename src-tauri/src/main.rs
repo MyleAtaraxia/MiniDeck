@@ -246,6 +246,7 @@ If you have already donated, thank you so much for your support!"#,
 			device_sleep::init_device_sleep();
 			power_events::init_power_events();
 			minilab3::hud::init_hud(app.handle());
+			minilab3::init_idle_oled();
 
 			let label = IconMenuItemBuilder::with_id("label", PRODUCT_NAME)
 				.icon(app.default_window_icon().unwrap().clone())

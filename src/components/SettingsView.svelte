@@ -111,6 +111,22 @@
 		</div>
 
 		<div class="flex flex-row items-center m-2 space-x-2">
+			<label for="settings-oled-idle" class="text-neutral-400">OLED Idle Screen</label>
+			<select
+				id="settings-oled-idle"
+				value={$settings.oled_idle_mode ?? "cycle"}
+				on:change={(e) => ($settings.oled_idle_mode = e.currentTarget.value)}
+				class="px-2 py-1 text-neutral-200 bg-neutral-800 border border-neutral-600 rounded-lg"
+			>
+				<option value="cycle">Cycle (Clock / Stats / Media)</option>
+				<option value="clock">Clock &amp; Profile</option>
+				<option value="stats">CPU &amp; RAM Stats</option>
+				<option value="media">Now Playing (Media)</option>
+				<option value="profile">Static Profile</option>
+			</select>
+		</div>
+
+		<div class="flex flex-row items-center m-2 space-x-2">
 			<label for="settings-sleep_timeout_minutes" class="text-neutral-400">{$t("settings.sleep_timeout_minutes")}</label>
 			<input
 				type="number"

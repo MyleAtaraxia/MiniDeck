@@ -13,6 +13,7 @@ export type Settings = {
 	developer: boolean;
 	disableelgato: boolean;
 	pad_velocity_threshold: number;
+	oled_idle_mode: string;
 };
 
 import { invoke } from "@tauri-apps/api/core";

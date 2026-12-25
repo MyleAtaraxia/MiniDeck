@@ -142,6 +142,7 @@ pub struct Settings {
 	pub developer: bool,
 	pub disableelgato: bool,
 	pub pad_velocity_threshold: u8,
+	pub oled_idle_mode: String,
 }
 
 impl Default for Settings {
@@ -162,6 +163,7 @@ impl Default for Settings {
 			developer: false,
 			disableelgato: false,
 			pad_velocity_threshold: 1,
+			oled_idle_mode: "cycle".to_owned(),
 		}
 	}
 }
